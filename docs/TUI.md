@@ -3,7 +3,7 @@
 The interactive terminal UI is the default mode. Launch it with:
 
 ```bash
-uv run ssltui
+ssltui
 ```
 
 On first launch the CA is uninitialised. Press **i** or click **Init CA** to
@@ -33,8 +33,10 @@ Press **n** to open the issue form:
 
 - **CN** — the primary hostname, e.g. `myapp.local` or `*.myapp.local`
 - **SANs** — additional names, space or comma-separated: DNS names and IP addresses.
-  The CN is always included automatically.
-- **Validity** — days, maximum 825 (Apple/browser limit)
+  The CN is always included automatically. Write IPv6 addresses with an explicit
+  prefix, e.g. `IP:::1`.
+- **Validity** — days, default 180, maximum 825. The form asks for confirmation
+  at 200 days or more, because browsers may reject longer-lived certificates.
 - **Key type** — EC P-384 (default) or RSA 4096
 
 Example SAN values:
@@ -77,7 +79,7 @@ work against another CA.
 | Key | Action |
 |-----|--------|
 | `r` | Force-renew (re-issues the cert immediately) |
-| `x` | Revoke and delete |
+| `x` | Revoke and delete immediately, without a confirmation prompt |
 | `Esc` | Close |
 
 ### Certificate / CA cert viewer
@@ -93,13 +95,14 @@ work against another CA.
 
 | Key | Action |
 |-----|--------|
-| `Enter` | Advance to next field; submit on last field |
+| `Enter` | Issue form: advance to the next field, submit on Validity. Init CA form: create the CA straight away, from any field |
 | `Esc` | Cancel |
 
 ## API server screen
 
 Started via `ssltui serve` from an interactive terminal (see
-[the README](../README.md#api-mode)); shows connection status and a live
+[the README](../README.md#api-mode)). Without a terminal, `serve` runs headless
+instead. The screen shows connection status and a live
 request/event log.
 
 | Key | Action |

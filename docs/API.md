@@ -7,7 +7,7 @@ local automation and test tooling — not internet-facing deployment.
 A read-only web dashboard is served alongside the API at `/dashboard`. It
 includes an **API Designer** that builds ready-to-run requests (curl, HTTPie,
 fetch, raw HTTP, or PowerShell) for every endpoint documented here. See the
-[Dashboard section of the README](README.md#dashboard).
+[Dashboard section of the README](../README.md#dashboard).
 
 ## Base URL
 
@@ -18,7 +18,7 @@ http://<host>:<port>/api/v1
 Defaults to `http://127.0.0.1:8080`. Start the server with:
 
 ```bash
-uv run ssltui serve --host 127.0.0.1 --port 8080
+ssltui serve --host 127.0.0.1 --port 8080
 ```
 
 If a dashboard/API server FQDN was configured when the CA was initialised,
@@ -27,8 +27,9 @@ certificate, and advertises `https://<host>:8443` as the default endpoint. The
 examples below use HTTP; swap the scheme and port for HTTPS. If the server
 certificate is missing (deleted or revoked), `serve` falls back to HTTP only.
 
-The CA must already be initialised (run the TUI once), and the Flask extra must
-be installed (`uv sync --extra api`).
+The CA must already be initialised (press **i** in the TUI). Flask is also
+required: the [installer](../README.md#install) includes it unless you set
+`SSLTUI_EXTRAS=""`. In a git checkout, run `uv sync --extra api`.
 
 ## Authentication
 
@@ -40,11 +41,7 @@ Authorization: Bearer <token>
 
 The token is read from the `SSLTUI_API_TOKEN` environment variable, or from the
 `api_token` file generated in the CA directory. A missing or incorrect token
-returns `401`:
-
-```json
-{ "error": "401 Unauthorized" }
-```
+returns `401` with the usual [JSON error body](#error-responses).
 
 The token can download private keys, so treat it as a secret and keep the
 server reachable only from trusted infrastructure.
@@ -121,7 +118,7 @@ Request body:
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
 | `cn` | string | yes | — | Common Name, e.g. `api.local` or `*.api.local` |
-| `sans` | string[] | no | `[]` | Extra names. Bare values are auto-classified as `DNS:` or `IP:`; explicit `DNS:`/`IP:` prefixes are honoured. |
+| `sans` | string[] | no | `[]` | Extra names. Bare IPv4 addresses become `IP:` entries and other bare values `DNS:`. Explicit `DNS:`/`IP:` prefixes are honoured; IPv6 addresses need one (`IP:::1`). |
 | `key_type` | string | no | `ec` | `ec` or `rsa` |
 | `validity_days` | int | no | `180` | Capped at 825 days |
 
@@ -154,7 +151,7 @@ outside that suffix is also rejected with `400` (IP SANs are exempt):
 ```
 
 A `cn` that already has a certificate returns `409 Conflict` — revoke it first
-(`DELETE` is not exposed; use the TUI or CLI to revoke):
+(revocation is only available in the TUI):
 
 ```json
 { "error": "a certificate for 'api.test.local' already exists; revoke it before issuing a new one" }
@@ -237,8 +234,13 @@ curl -s -H "Authorization: Bearer $SSLTUI_API_TOKEN" \
 GET /api/v1/crl.pem
 ```
 
-Returns the CA's PEM-encoded certificate revocation list. Responds `404` if no
-certificate has been revoked yet (the CRL is generated on the first revocation).
+Returns the CA's PEM-encoded certificate revocation list. The first CRL is
+created when the CA is initialised, so the list is available before anything has
+been revoked. Responds `404` only if `ca.crl` is missing.
+
+The file is a history: each revocation, and each refresh by `ssltui renew`,
+appends a new PEM block. **The last block is the current CRL.** Tools that read
+only the first block see the oldest one, so extract the last block for them.
 
 ```bash
 curl -s -H "Authorization: Bearer $SSLTUI_API_TOKEN" \
