@@ -38,10 +38,27 @@ Install `uv` if you don't have it:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-## Quick start
+## Install
+
+One line — installs `uv` if needed, then the latest released `ssltui` (with the
+API/dashboard extra) into `~/.local/bin`. No root required:
 
 ```bash
-git clone https://github.com/hampuslinden/ssltui.git
+curl -LsSf https://raw.githubusercontent.com/hali-coding/ssltui/main/install.sh | sh
+```
+
+Options (set before `sh`): `SSLTUI_VERSION=v0.2.0` pins a release (default
+`latest`; falls back to `main` if nothing is released yet), and `SSLTUI_EXTRAS=""`
+skips the Flask extra. Re-run to upgrade; `uv tool uninstall ssltui` removes it.
+Prefer to read it first? Download `install.sh`, inspect, then `sh install.sh`.
+Each GitHub release also carries the wheel, sdist, `install.sh` and `SHA256SUMS`.
+
+Once installed, run `ssltui` instead of `uv run ssltui` in the examples below.
+
+## Quick start (from source)
+
+```bash
+git clone https://github.com/hali-coding/ssltui.git
 cd ssltui
 uv sync          # installs Python 3.11+ and textual into a local venv
 uv run ssltui    # launch the TUI

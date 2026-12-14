@@ -36,9 +36,9 @@ api = ["flask>=3.0"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
 
 [project.urls]
-Homepage = "https://github.com/hampuslinden/ssltui"
-Repository = "https://github.com/hampuslinden/ssltui"
-Issues = "https://github.com/hampuslinden/ssltui/issues"
+Homepage = "https://github.com/hali-coding/ssltui"
+Repository = "https://github.com/hali-coding/ssltui"
+Issues = "https://github.com/hali-coding/ssltui/issues"
 
 [project.scripts]
 ssltui = "ssltui.__main__:main"

@@ -37,3 +37,6 @@ test-results/
 dist/
 build/
 *.egg-info/
+
+# release-please state (re-include; `.*` above would hide it)
+!.release-please-manifest.json

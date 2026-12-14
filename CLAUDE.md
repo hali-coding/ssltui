@@ -145,6 +145,25 @@ Cron entry (installed by the app):
 Renewal threshold: renew if cert expires within 30 days (configurable). The `renew` command must be fully non-interactive and safe to run as a cron job with no TTY.
 
 
+## Releases and installation
+
+- Releases are cut by [release-please](https://github.com/googleapis/release-please)
+  (`.github/workflows/release-please.yaml`, `release-please-config.json`,
+  `.release-please-manifest.json`). Commits to `main` must follow Conventional
+  Commits (`feat:`, `fix:`, `docs:`, `build(deps):` …); release-please keeps an
+  open release PR that bumps the version and `CHANGELOG.md`. Merging it tags
+  `vX.Y.Z`, creates the GitHub release and uploads wheel, sdist, `install.sh`
+  and `SHA256SUMS`.
+- The version lives in `pyproject.toml` and `ssltui/__init__.py`
+  (`# x-release-please-version`); the workflow re-runs `uv lock` on the release
+  PR branch so `uv.lock` follows. Never bump versions by hand.
+- `install.sh` is the one-line installer (`curl … | sh`). It must stay POSIX
+  `sh` (Ubuntu's `sh` is dash), wrap everything in `main()` so a truncated
+  download cannot run, need no root, and install via
+  `uv tool install` from the tag's GitHub source tarball. It does not install
+  the cron entry; it prints the line using the uv tool bin path.
+- See `docs/RELEASING.md`.
+
 ## Infrastructure Requirements
 
 - Linux host with Python 3.11+ and OpenSSL installed.
