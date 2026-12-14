@@ -248,8 +248,8 @@ or `full` (chain + key concatenated).
 ssltui audit   # every recorded event, oldest first
 ```
 
-The log covers certificate issue, renewal and revocation, private key downloads
-through the API and TUI, and rejected API requests.
+The log covers certificate issue, renewal and revocation, every private key
+access (API, TUI and `ssltui get`), and rejected API requests.
 
 ### Cron entry
 

@@ -395,6 +395,16 @@ def _cmd_get(args) -> None:
     else:  # full
         data = Path(entry["chain"]).read_bytes() + Path(entry["key"]).read_bytes()
 
+    # Audit before releasing the key, so an export can never go unrecorded.
+    if what in ("key", "full"):
+        store.add_event(
+            root,
+            "key_download",
+            cn=entry["cn"],
+            method="cli",
+            detail="save" if out_path else "stdout",
+        )
+
     if out_path:
         out = Path(out_path)
         out.write_bytes(data)
