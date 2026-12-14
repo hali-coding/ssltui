@@ -1,0 +1,63 @@
+# Weekly, batched dependency updates. Minor and patch Python bumps arrive as one
+# PR; each major gets its own so a breaking one cannot hold up the rest.
+#
+# Commit prefixes are Conventional Commits because release-please reads them.
+# "build" and "ci" do not trigger a release on their own.
+version: 2
+
+updates:
+  # pyproject.toml + uv.lock
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Etc/UTC
+    # Include transitive packages (werkzeug, jinja2, rich ...), not just the
+    # ones named in pyproject.toml.
+    allow:
+      - dependency-type: all
+    # Update uv.lock but leave the ">=" floors in pyproject.toml alone: they
+    # state the oldest version we support, not the newest one we tested.
+    versioning-strategy: increase-if-necessary
+    # Let releases age before proposing them, longer for bigger jumps. Security
+    # updates ignore this.
+    cooldown:
+      default-days: 7
+      semver-minor-days: 14
+      semver-major-days: 30
+    groups:
+      python-minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope
+
+  # Actions used in .github/workflows
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Etc/UTC
+    cooldown:
+      default-days: 7
+    # Majors included: actions are pinned to major tags, so nearly every update
+    # is a major.
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns: ["*"]
+      github-actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope
