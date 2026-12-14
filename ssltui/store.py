@@ -12,12 +12,34 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 from ssltui import config
+
+_BUSY_TIMEOUT_S = 5.0
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Put the database in WAL mode, waiting out other connections doing the same.
+
+    Switching a new database to WAL needs an exclusive lock, and SQLite can
+    report "database is locked" for it immediately instead of honouring
+    ``busy_timeout``, so retry here. The mode is persistent: once any connection
+    has made the switch, this is a no-op.
+    """
+    deadline = time.monotonic() + _BUSY_TIMEOUT_S
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 @contextmanager
@@ -29,10 +51,21 @@ def _connect(root: Path) -> Iterator[sqlite3.Connection]:
     is committed on clean exit (rolled back on error) and the connection is
     always closed.
     """
-    conn = sqlite3.connect(config.db_path(root))
+    conn = sqlite3.connect(config.db_path(root), timeout=_BUSY_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        _enable_wal(conn)
+        _create_schema(conn)
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS certs (
@@ -57,14 +90,6 @@ def _connect(root: Path) -> Iterator[sqlite3.Connection]:
         );
         """
     )
-    try:
-        yield conn
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def _bump_version(conn: sqlite3.Connection) -> None:
