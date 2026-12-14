@@ -533,6 +533,17 @@ class CertDetailScreen(ModalScreen):
             self.query_one("#status", Static).update(f"[red]{exc}[/red]")
 
     def action_revoke(self) -> None:
+        self.app.push_screen(
+            ConfirmScreen(
+                title=f"Revoke {self._entry['cn']}?",
+                message="All cert files will be permanently deleted.",
+            ),
+            self._on_revoke_confirmed,
+        )
+
+    def _on_revoke_confirmed(self, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
         cn = self._entry["cn"]
         try:
             revoke_cert(_root(), cn)
