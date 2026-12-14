@@ -112,7 +112,10 @@ $SSLTUI_DIR/
 │   │   ├── cert.key   (chmod 600)
 │   │   └── chain.crt  # cert + CA bundled
 │   └── ...
-└── ca.crl          # certificate revocation list (PEM, regenerated on each revocation)
+├── api_token       # generated API/dashboard bearer token (chmod 600)
+├── renewal.log     # output of the cron renewal job, if configured
+└── ca.crl          # CRL history (PEM; created at init, a new block is appended on
+                    # each revocation and by `renew` near expiry; last block is current)
 ```
 
 ### Metadata store (`ca.db`)
@@ -130,16 +133,17 @@ server_fqdn, an optional `name_suffix` CN/SAN policy, and a `version` counter
 the dashboard/TUI watchers poll to refresh).
 
 Events record lifecycle actions (`issue`, `renew`, `revoke`) and every private
-**key access** (`key_download`), each tagged with the originating `method`
+**key access** (`key_download`), plus rejected API requests (`invalid_request`),
+each tagged with the originating `method`
 (`api` / `tui` / `cli` / `cron`). The events table is the system of record for
 the dashboard and TUI live activity logs.
 
 ## Renewal
 
-Cron entry (installed by the app):
+Cron entry (printed by `install.sh`, added by the user with `crontab -e`):
 
 ```bash
-0 3 * * * /usr/bin/python3 -m ssltui renew >> ~/.local/share/ssltui/renewal.log 2>&1
+0 3 * * * $HOME/.local/bin/ssltui renew >> $HOME/.local/share/ssltui/renewal.log 2>&1
 ```
 
 Renewal threshold: renew if cert expires within 30 days (configurable). The `renew` command must be fully non-interactive and safe to run as a cron job with no TTY.
@@ -192,7 +196,7 @@ Renewal threshold: renew if cert expires within 30 days (configurable). The `ren
 
 ## Documentation
 
-- The root README.md should include the overview, installation instructions, and usage examples.
+- The root README.md should include the overview, installation instructions, and usage examples. The `deploy.halicode.com` one-liner is the primary install method; examples use plain `ssltui`, and `uv run ssltui` belongs only in the Development section.
 
 - The CLAUDE.md file should include the technical overview, architecture, and design decisions.
 

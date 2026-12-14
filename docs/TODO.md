@@ -2,19 +2,20 @@
 
 ## Packaging & distribution
 
-### Make it pip-installable
+The supported install path is the one-line installer at
+`https://deploy.halicode.com/ssltui.sh` (see the
+[README](../README.md#install)). The release workflow publishes it and attaches a
+wheel and sdist to each GitHub release. The items below are optional additions.
 
-The project already builds a wheel and sdist via `hatchling` (`uv build`), so the
-remaining work is about getting it in front of users:
+### Publish to PyPI
 
 - [ ] Publish to PyPI so `pip install ssltui` works (with the optional API extra:
       `pip install "ssltui[api]"`).
   - [ ] Register the `ssltui` name on PyPI / TestPyPI.
-  - [ ] Add a release workflow (build + `twine upload`, or `uv publish`) gated on
-        version tags.
+  - [ ] Add a `uv publish` step to the existing release workflow
+        (`.github/workflows/release-please.yaml`).
   - [ ] Verify metadata renders on the PyPI page (README, license, project URLs).
-- [ ] Document the install path in README (`pip install ssltui`, plus `pipx install
-      ssltui` for an isolated user install).
+- [ ] Mention PyPI in the README as an alternative to the installer.
 - [ ] Pin/declare a minimum `openssl` expectation in the docs (runtime dependency,
       not a Python package).
 
@@ -23,7 +24,6 @@ remaining work is about getting it in front of users:
 Goal: `ssltui` behaves like a first-class system tool, not just a Python entry point.
 
 - [ ] Ship via system package managers so it lands on `$PATH` natively:
-  - [ ] A `pipx`-based one-liner as the interim story.
   - [ ] Distro packages — `.deb` / `.rpm`, and an AUR entry.
   - [ ] Explore a self-contained binary (e.g. `pyinstaller` / `shiv` / `zipapp`)
         so it runs without a managed Python environment.

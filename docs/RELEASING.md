@@ -57,10 +57,18 @@ git commit --allow-empty -m "chore: release 1.0.0" -m "Release-As: 1.0.0"
 
 ```bash
 curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
-SSLTUI_VERSION=v0.2.0 sh install.sh     # pin a release
-SSLTUI_VERSION=main   sh install.sh     # track the main branch
-SSLTUI_EXTRAS=""      sh install.sh     # TUI/CLI only, no Flask
 ```
+
+Options go on the `sh` side of the pipe:
+
+```bash
+curl -fsSL https://deploy.halicode.com/ssltui.sh | SSLTUI_VERSION=v0.2.0 sh  # pin a release
+curl -fsSL https://deploy.halicode.com/ssltui.sh | SSLTUI_VERSION=main sh    # track main
+curl -fsSL https://deploy.halicode.com/ssltui.sh | SSLTUI_EXTRAS="" sh       # no Flask
+```
+
+To test installer changes before a release, run the repository copy with
+`sh install.sh`; it takes the same variables.
 
 It needs `openssl` and `curl` or `wget`, installs `uv` if missing, and runs
 `uv tool install --force "ssltui[api] @ <tag source tarball>"`: a private venv

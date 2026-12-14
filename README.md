@@ -20,24 +20,6 @@ Use it when you need locally trusted certificates for things like:
 Do not expose the CA private key, issued private keys, or the API server to
 untrusted networks. If you need publicly trusted certificates, use a real CA.
 
-## Requirements
-
-- Linux host (WSL2 on Windows works)
-- [uv](https://docs.astral.sh/uv/) — handles Python 3.11+ and dependencies
-- OpenSSL (`openssl` in `$PATH`)
-
-Check you have OpenSSL:
-
-```
-openssl version
-```
-
-Install `uv` if you don't have it:
-
-```
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
 ## Install
 
 One line, as your normal user (no root):
@@ -46,26 +28,56 @@ One line, as your normal user (no root):
 curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
 ```
 
-It installs `uv` if needed, then the latest release of `ssltui` (with the
-API/dashboard extra) into its own virtualenv under
-`~/.local/share/uv/tools/ssltui/`, with a symlink at `~/.local/bin/ssltui`.
-Nothing is written outside `~/.local`.
+You need a Linux host (WSL2 on Windows works) with `openssl` and either `curl`
+or `wget` (`wget -qO- https://deploy.halicode.com/ssltui.sh | sh`). The installer takes care of the rest: it installs
+[uv](https://docs.astral.sh/uv/) if it is missing (uv fetches Python 3.11+ when
+the system has none), then the latest release of `ssltui`, including the
+API/dashboard extra.
 
-Options (set before `sh`): `SSLTUI_VERSION=v0.2.0` pins a release or
-`SSLTUI_VERSION=main` tracks the branch, and `SSLTUI_EXTRAS=""` skips the Flask
-extra. Re-run to upgrade; `uv tool uninstall ssltui` removes it. Prefer to read
-it first? Download it, inspect, then `sh ssltui.sh`. Each GitHub release also
-carries the wheel, sdist, a version-pinned `install.sh` and `SHA256SUMS`.
+`ssltui` gets its own virtualenv under `~/.local/share/uv/tools/ssltui/`, with a
+symlink at `~/.local/bin/ssltui`. If that directory is not on your `PATH`, the
+installer tells you how to add it.
 
-Once installed, run `ssltui` instead of `uv run ssltui` in the examples below.
+### Upgrade and uninstall
 
-## Quick start (from source)
+Re-run the installer to upgrade to the latest release. To remove `ssltui`:
 
 ```bash
-git clone https://github.com/hali-coding/ssltui.git
-cd ssltui
-uv sync          # installs Python 3.11+ and textual into a local venv
-uv run ssltui    # launch the TUI
+uv tool uninstall ssltui
+```
+
+Uninstalling leaves your CA in `~/.local/share/ssltui/` untouched.
+
+### Installer options
+
+Set these on the `sh` side of the pipe:
+
+| Variable | Effect |
+|----------|--------|
+| `SSLTUI_VERSION=v0.2.0` | Install a specific release |
+| `SSLTUI_VERSION=main` | Track the `main` branch |
+| `SSLTUI_EXTRAS=""` | TUI and CLI only, without Flask (no API or dashboard) |
+
+```bash
+curl -fsSL https://deploy.halicode.com/ssltui.sh | SSLTUI_VERSION=v0.2.0 sh
+```
+
+To read the script before running it:
+
+```bash
+curl -fsSL https://deploy.halicode.com/ssltui.sh -o ssltui-install.sh
+less ssltui-install.sh
+sh ssltui-install.sh
+```
+
+Each [GitHub release](https://github.com/hali-coding/ssltui/releases) also
+carries the wheel, sdist, a version-pinned `install.sh` and `SHA256SUMS`. To run
+from a git checkout instead, see [Development](#development).
+
+## Quick start
+
+```bash
+ssltui
 ```
 
 On first launch the CA is uninitialised. Press **i** or click **Init CA** to
@@ -84,14 +96,15 @@ Certificates and keys are stored in `~/.local/share/ssltui/` by default.
 Override with an environment variable:
 
 ```bash
-SSLTUI_DIR=~/my-ca uv run ssltui
+SSLTUI_DIR=~/my-ca ssltui
 ```
 
-Or pass the path as the first argument (also works with subcommands):
+Or pass the path as the first argument, shorthand for `--dir PATH` (also works
+with subcommands):
 
 ```bash
-uv run ssltui ~/my-ca
-uv run ssltui ~/my-ca status
+ssltui ~/my-ca
+ssltui ~/my-ca status
 ```
 
 Each directory is an independent CA. You can maintain multiple CAs by pointing
@@ -105,7 +118,7 @@ there is currently no way to switch directories at runtime from within the TUI.
 ├── ca.key          # CA private key (0600)
 ├── ca.crt          # CA certificate (self-signed)
 ├── ca.db           # SQLite store: cert index, revocations, event log, counters
-├── ca.crl          # certificate revocation list (PEM)
+├── ca.crl          # revocation list history (PEM, last block is current)
 ├── api_token       # generated API/dashboard bearer token (0600)
 ├── certs/
 │   └── <cn>/
@@ -123,7 +136,7 @@ read and write concurrently without explicit file locking.
 
 ## Using the TUI
 
-The interactive TUI is the default mode (`uv run ssltui`). Press **i** to
+The interactive TUI is the default mode (`ssltui`). Press **i** to
 initialise the CA and **n** to issue a certificate. For the full keyboard
 reference and the issue-form walkthrough, see [TUI.md](docs/TUI.md).
 
@@ -134,13 +147,16 @@ left, with footer key bindings for the common actions.
 
 ## Trusting the root CA
 
-After creating your CA, get the root certificate one of two ways:
+After creating your CA, get the root certificate in any of these ways:
 
+- **From the command line** — `ssltui getroot --out local-ca.crt`.
 - **In the TUI** — press **c** to view the root certificate PEM, then **y** to
   copy it to the clipboard or **s** to save it to a file.
 - **From the dashboard** — if the API server is running, click **↓ CA cert** in
-  the status bar to download `ca.crt`. (Only the public CA certificate is served
-  over the web — never private keys.)
+  the status bar to download `ca.crt`, or fetch `/dashboard/ca/ca.crt` directly;
+  it needs no token. The dashboard never serves private keys.
+
+The examples below assume the file is called `local-ca.crt`.
 
 ### Linux (system trust)
 
@@ -170,29 +186,34 @@ Import-Certificate -FilePath "local-ca.crt" -CertStoreLocation Cert:\LocalMachin
 ### Print expiry status
 
 ```bash
-uv run ssltui status          # exits 0 if all certs ok, 1 if any expired
-uv run ssltui ~/my-ca status  # same for a specific CA dir
+ssltui status          # exits 0 if all certs ok, 1 if any expired
+ssltui ~/my-ca status  # same for a specific CA dir
 ```
 
 ### Renew expiring certs
 
-Renews all certs expiring within 30 days:
+Renews all certs expiring within 30 days (change the window with `--threshold`):
 
 ```bash
-uv run ssltui renew
+ssltui renew
+ssltui renew --threshold 14
 ```
 
 Renew a specific cert by CN:
 
 ```bash
-uv run ssltui renew --cert myapp.local
+ssltui renew --cert myapp.local
 ```
 
 ### Issue non-interactively
 
 ```bash
-uv run ssltui issue --cn api.local --san www.api.local --san 10.0.0.1 --days 365
+ssltui issue --cn api.local --san www.api.local --san 10.0.0.1 --days 90
 ```
+
+Repeat `--san` for each name. Write IPv6 addresses with an explicit prefix, e.g.
+`--san IP:::1`. `--key-type rsa` selects RSA 4096 instead of EC P-384, and
+`--days` defaults to 180 (maximum 825).
 
 ### Get the root CA certificate
 
@@ -201,9 +222,9 @@ store. A short summary is written to stderr when run interactively, so the
 redirected output stays a clean PEM:
 
 ```bash
-uv run ssltui getroot > local-ca.crt
+ssltui getroot > local-ca.crt
 # or write it directly
-uv run ssltui getroot --out local-ca.crt
+ssltui getroot --out local-ca.crt
 ```
 
 ### Get a certificate, key, chain, or bundle
@@ -213,9 +234,9 @@ it prompts interactively; non-interactively, `--cn` is required and `--what`
 defaults to `cert`:
 
 ```bash
-uv run ssltui get --cn api.local --what cert            # to stdout
-uv run ssltui get --cn api.local --what key --out api.key  # key + chmod 600
-uv run ssltui get --cn api.local --what full --out api.pem # chain + key bundle
+ssltui get --cn api.local --what cert            # to stdout
+ssltui get --cn api.local --what key --out api.key  # key + chmod 600
+ssltui get --cn api.local --what full --out api.pem # chain + key bundle
 ```
 
 `--what` accepts `cert` (leaf cert), `key` (private key), `chain` (leaf + CA),
@@ -224,16 +245,22 @@ or `full` (chain + key concatenated).
 ### Print the audit log
 
 ```bash
-uv run ssltui audit   # every issue/renew/revoke/key_download event, oldest first
+ssltui audit   # every recorded event, oldest first
 ```
+
+The log covers certificate issue, renewal and revocation, private key downloads
+through the API and TUI, and rejected API requests.
 
 ### Cron entry
 
-Add a crontab entry manually:
+Nothing schedules renewal for you. Run `crontab -e` and add the line the
+installer prints:
 
 ```
-0 3 * * * /path/to/venv/bin/ssltui renew >> ~/.local/share/ssltui/renewal.log 2>&1
+0 3 * * * $HOME/.local/bin/ssltui renew >> $HOME/.local/share/ssltui/renewal.log 2>&1
 ```
+
+The same run also refreshes the CRL when it is close to expiry.
 
 ## API mode
 
@@ -244,7 +271,8 @@ not internet-facing deployment.
 ### Prerequisites
 
 - the CA must already be initialised
-- install the API extra: `uv sync --extra api`
+- Flask must be present: the installer includes it unless you set
+  `SSLTUI_EXTRAS=""`
 - provide an API token with `SSLTUI_API_TOKEN`, or use the generated
   `api_token` file in the CA directory
 
@@ -253,19 +281,13 @@ not internet-facing deployment.
 Bind to localhost by default:
 
 ```bash
-uv run ssltui serve
+ssltui serve
 ```
 
 Listen on another address or port:
 
 ```bash
-uv run ssltui serve --host 0.0.0.0 --port 8080 --https-port 8443
-```
-
-The helper script installs the Flask extra and starts the same command:
-
-```bash
-./ssltui_web.sh --host 0.0.0.0 --port 8080
+ssltui serve --host 0.0.0.0 --port 8080 --https-port 8443
 ```
 
 #### Running in the background on a server
@@ -276,7 +298,7 @@ To keep it running on a remote server after you disconnect, start it inside a
 
 ```bash
 tmux new -s ssltui          # start a session
-uv run ssltui serve --host 0.0.0.0 --port 8080
+ssltui serve --host 0.0.0.0 --port 8080
 # detach with Ctrl-b then d — the server keeps running
 ```
 
@@ -301,7 +323,7 @@ Clients connecting over HTTPS should trust your `ca.crt` (see
 
 ### Authentication
 
-Every request must include a bearer token:
+Every `/api/v1` request must include a bearer token:
 
 ```bash
 Authorization: Bearer <token>
@@ -360,7 +382,7 @@ material for internal services. A common pattern is:
 1. start `ssltui serve` on a trusted runner, sidecar, or cluster-internal
    utility pod
 2. create a cert for the test hostname before the suite starts
-3. download the cert, key, and CA cert into a Kubernetes `Secret` or mounted
+3. download the cert, key, and CA cert (`/dashboard/ca/ca.crt`) into a Kubernetes `Secret` or mounted
    test workspace
 4. mount that material into the application pod and the test client pod
 5. trust the CA cert in the test container so HTTPS verification succeeds
@@ -386,7 +408,7 @@ Starting the API server also serves a read-only web dashboard at
 `/dashboard` on the same host and port:
 
 ```bash
-uv run ssltui serve            # dashboard at http://127.0.0.1:8080/dashboard
+ssltui serve            # dashboard at http://127.0.0.1:8080/dashboard
 ```
 
 ![ssltui web dashboard with certificate list and live event log](docs/artifacts/webui.png)
@@ -434,11 +456,22 @@ NULL ciphers.
 
 ## Development
 
-Install the dev tooling (Ruff + pytest) into the venv:
+To work on `ssltui`, or run unreleased code, use a git checkout. You need
+[uv](https://docs.astral.sh/uv/) and `openssl`:
 
 ```bash
-uv sync --extra dev
+git clone https://github.com/hali-coding/ssltui.git
+cd ssltui
+uv sync --all-extras   # Python 3.11+, textual, Flask, Ruff and pytest in .venv
+uv run ssltui          # run the checkout
 ```
+
+In a checkout, prefix the commands in this document with `uv run`.
+
+Two helper scripts install `uv` if needed, sync dependencies and start the app:
+`./ssltui.sh` (TUI and CLI) and `./ssltui_web.sh` (API server and dashboard).
+The `ssltui.sh` in the repository is this launcher, not the installer published
+at `deploy.halicode.com/ssltui.sh`.
 
 Lint, autofix, and format with [Ruff](https://docs.astral.sh/ruff/):
 
@@ -449,7 +482,7 @@ uv run ruff format .         # format in place
 uv run ruff format --check . # verify formatting (what CI runs)
 ```
 
-Run the tests:
+Run the tests (the TUI tests are skipped if `tmux` is not installed):
 
 ```bash
 uv run pytest
@@ -457,3 +490,4 @@ uv run pytest
 
 CI runs the same `ruff check`, `ruff format --check`, and `pytest` on every pull
 request against `main` (see [.github/workflows/pr.yaml](.github/workflows/pr.yaml)).
+Releases are described in [RELEASING.md](docs/RELEASING.md).
