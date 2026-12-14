@@ -79,7 +79,7 @@ work against another CA.
 | Key | Action |
 |-----|--------|
 | `r` | Force-renew (re-issues the cert immediately) |
-| `x` | Revoke and delete immediately, without a confirmation prompt |
+| `x` | Revoke and delete (asks for confirmation) |
 | `Esc` | Close |
 
 ### Certificate / CA cert viewer

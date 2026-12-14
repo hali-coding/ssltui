@@ -60,7 +60,7 @@ def refresh_crl(root: Path, threshold_days: int = 7) -> bool:
         generate_crl(root)
         return True
 
-    last_pem = _last_crl_pem(crl_path)
+    last_pem = last_crl_pem(crl_path)
     if last_pem is None:
         generate_crl(root)
         return True
@@ -81,7 +81,7 @@ def refresh_crl(root: Path, threshold_days: int = 7) -> bool:
     return False
 
 
-def _last_crl_pem(crl_path: Path) -> bytes | None:
+def last_crl_pem(crl_path: Path) -> bytes | None:
     """Return the last PEM CRL block from ca.crl, or None if the file is empty."""
     text = crl_path.read_text()
     begin = "-----BEGIN X509 CRL-----"
