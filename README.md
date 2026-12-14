@@ -40,18 +40,22 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ## Install
 
-One line — installs `uv` if needed, then the latest released `ssltui` (with the
-API/dashboard extra) into `~/.local/bin`. No root required:
+One line, as your normal user (no root):
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/hali-coding/ssltui/main/install.sh | sh
+curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
 ```
 
-Options (set before `sh`): `SSLTUI_VERSION=v0.2.0` pins a release (default
-`latest`; falls back to `main` if nothing is released yet), and `SSLTUI_EXTRAS=""`
-skips the Flask extra. Re-run to upgrade; `uv tool uninstall ssltui` removes it.
-Prefer to read it first? Download `install.sh`, inspect, then `sh install.sh`.
-Each GitHub release also carries the wheel, sdist, `install.sh` and `SHA256SUMS`.
+It installs `uv` if needed, then the latest release of `ssltui` (with the
+API/dashboard extra) into its own virtualenv under
+`~/.local/share/uv/tools/ssltui/`, with a symlink at `~/.local/bin/ssltui`.
+Nothing is written outside `~/.local`.
+
+Options (set before `sh`): `SSLTUI_VERSION=v0.2.0` pins a release or
+`SSLTUI_VERSION=main` tracks the branch, and `SSLTUI_EXTRAS=""` skips the Flask
+extra. Re-run to upgrade; `uv tool uninstall ssltui` removes it. Prefer to read
+it first? Download it, inspect, then `sh ssltui.sh`. Each GitHub release also
+carries the wheel, sdist, a version-pinned `install.sh` and `SHA256SUMS`.
 
 Once installed, run `ssltui` instead of `uv run ssltui` in the examples below.
 

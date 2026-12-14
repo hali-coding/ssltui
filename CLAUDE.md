@@ -152,15 +152,19 @@ Renewal threshold: renew if cert expires within 30 days (configurable). The `ren
   `.release-please-manifest.json`). Commits to `main` must follow Conventional
   Commits (`feat:`, `fix:`, `docs:`, `build(deps):` …); release-please keeps an
   open release PR that bumps the version and `CHANGELOG.md`. Merging it tags
-  `vX.Y.Z`, creates the GitHub release and uploads wheel, sdist, `install.sh`
-  and `SHA256SUMS`.
+  `vX.Y.Z`, creates the GitHub release, uploads wheel, sdist, a
+  version-stamped `install.sh` and `SHA256SUMS`, and publishes the stamped
+  installer to `https://deploy.halicode.com/ssltui.sh` (shared R2 bucket).
 - The version lives in `pyproject.toml` and `ssltui/__init__.py`
   (`# x-release-please-version`); the workflow re-runs `uv lock` on the release
   PR branch so `uv.lock` follows. Never bump versions by hand.
 - `install.sh` is the one-line installer (`curl … | sh`). It must stay POSIX
   `sh` (Ubuntu's `sh` is dash), wrap everything in `main()` so a truncated
   download cannot run, need no root, and install via
-  `uv tool install` from the tag's GitHub source tarball. It does not install
+  `uv tool install` from the tag's GitHub source tarball (venv under
+  `~/.local/share/uv/tools/ssltui`, symlink in `~/.local/bin`). Only the
+  `STAMPED_VERSION=` assignment is stamped at release; the `"@VERSION@"`
+  sentinel in the comparison must stay literal. It does not install
   the cron entry; it prints the line using the uv tool bin path.
 - See `docs/RELEASING.md`.
 

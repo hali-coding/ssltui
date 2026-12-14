@@ -17,22 +17,33 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
    `CHANGELOG.md`, and a follow-up job refreshes `uv.lock` on that branch.
 3. Merge the release PR when you want to ship. The workflow then:
    - tags `vX.Y.Z` and publishes a GitHub release with the changelog;
-   - builds the wheel and sdist with `uv build`;
-   - uploads them plus `install.sh` and `SHA256SUMS` to the release.
+   - builds the wheel and sdist with `uv build` (reproducible via
+     `SOURCE_DATE_EPOCH`);
+   - stamps `install.sh` with the version (`STAMPED_VERSION`), so the
+     published copy installs exactly that release;
+   - uploads the wheel, sdist, stamped `install.sh` and `SHA256SUMS` to the
+     release;
+   - publishes the stamped installer to the shared R2 bucket as
+     `https://deploy.halicode.com/ssltui.sh` (via pinned `wrangler`);
+   - appends install instructions to the release notes.
 
-The one-line installer resolves the newest release from
-`https://github.com/hali-coding/ssltui/releases/latest`, so it picks up the new
-version as soon as the release is published.
+Release runs are serialized (`concurrency: release`, never cancelled), since a
+run in flight may already have tagged.
+
+The unstamped `install.sh` in the repository resolves the newest release from
+`https://github.com/hali-coding/ssltui/releases/latest` instead.
 
 ## One-time repository setup
 
 - **Settings → Actions → General → Workflow permissions**: enable
-  *Allow GitHub Actions to create and approve pull requests*. Without it
-  release-please cannot open the release PR.
-- PRs created with the default `GITHUB_TOKEN` do not trigger other workflows, so
-  `pr.yaml` (lint/tests) will not run on release PRs. If you want CI there,
-  create a fine-grained PAT (contents + pull-requests: write), store it as a
-  secret, and pass it as `token:` to `googleapis/release-please-action`.
+  *Allow GitHub Actions to create and approve pull requests*.
+- **Secrets** `CLOUDFLARE_API_TOKEN` (R2 write) and `CLOUDFLARE_ACCOUNT_ID`,
+  and **variable** `R2_BUCKET` (`deploy`). A release without them fails at the
+  publish step rather than leaving the short URL on the old version.
+- Optional **secret** `RELEASE_PLEASE_TOKEN`: a PAT (contents + pull-requests:
+  write). PRs opened with the default `GITHUB_TOKEN` don't trigger `pr.yaml`,
+  so without it lint/tests never run on release PRs. The workflow falls back
+  to `GITHUB_TOKEN` when it isn't set.
 
 ## Forcing a specific version
 
@@ -45,11 +56,13 @@ git commit --allow-empty -m "chore: release 1.0.0" -m "Release-As: 1.0.0"
 ## Installer
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/hali-coding/ssltui/main/install.sh | sh
+curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
 SSLTUI_VERSION=v0.2.0 sh install.sh     # pin a release
 SSLTUI_VERSION=main   sh install.sh     # track the main branch
 SSLTUI_EXTRAS=""      sh install.sh     # TUI/CLI only, no Flask
 ```
 
 It needs `openssl` and `curl` or `wget`, installs `uv` if missing, and runs
-`uv tool install --force "ssltui[api] @ <tag source tarball>"`. Nothing needs root.
+`uv tool install --force "ssltui[api] @ <tag source tarball>"`: a private venv
+in `~/.local/share/uv/tools/ssltui/` plus a symlink at `~/.local/bin/ssltui`.
+Nothing needs root.
