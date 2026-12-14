@@ -1,21 +1,29 @@
 #!/bin/sh
 # ssltui installer — installs the `ssltui` command for the current user.
 #
-#   curl -LsSf https://raw.githubusercontent.com/hali-coding/ssltui/main/install.sh | sh
-#   wget -qO-  https://raw.githubusercontent.com/hali-coding/ssltui/main/install.sh | sh
+#   curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
+#   wget -qO-  https://deploy.halicode.com/ssltui.sh | sh
+#
+# The copy published with a release (deploy.halicode.com and the release's
+# install.sh asset) is stamped with that release and installs it; the copy in
+# the repository is unstamped and resolves the latest release.
 #
 # Environment overrides:
-#   SSLTUI_VERSION   release tag to install (e.g. v0.2.0), "latest" (default),
+#   SSLTUI_VERSION   release tag to install (e.g. v0.2.0), "latest",
 #                    or a branch name such as "main"
 #   SSLTUI_EXTRAS    pip extras to install (default: "api" — Flask API/dashboard);
 #                    set to "" for the TUI/CLI only
 #
-# No root required: uv (if missing) and ssltui land in ~/.local/bin.
+# No root required. ssltui goes into its own venv under ~/.local/share/uv/tools/
+# with a symlink in ~/.local/bin (uv, if missing, also lands in ~/.local/bin).
 # The whole script is wrapped in main() so a truncated download never runs.
 
 set -eu
 
 SSLTUI_REPO="hali-coding/ssltui"
+# Rewritten to the release version by the release workflow. Only this
+# assignment is stamped: the comparison in main() keeps the bare sentinel.
+STAMPED_VERSION="@VERSION@"
 
 say() { printf 'ssltui-install: %s\n' "$*"; }
 err() { printf 'ssltui-install: error: %s\n' "$*" >&2; exit 1; }
@@ -71,7 +79,13 @@ main() {
     export PATH
     ensure_uv
 
-    version="${SSLTUI_VERSION:-latest}"
+    if [ -n "${SSLTUI_VERSION:-}" ]; then
+        version="$SSLTUI_VERSION"
+    elif [ "$STAMPED_VERSION" != "@VERSION@" ]; then
+        version="v$STAMPED_VERSION"
+    else
+        version="latest"
+    fi
     if [ "$version" = "latest" ]; then
         version=$(latest_tag)
         if [ -z "$version" ]; then
@@ -96,8 +110,10 @@ main() {
     say "installing ssltui $version"
     uv tool install --force --python '>=3.11' "$spec"
 
+    tool_dir=$(uv tool dir 2>/dev/null || printf '%s' "$HOME/.local/share/uv/tools")
     bin_dir=$(uv tool dir --bin 2>/dev/null || printf '%s' "$HOME/.local/bin")
-    say "installed: $bin_dir/ssltui"
+    say "installed: $tool_dir/ssltui (isolated venv)"
+    say "command:   $bin_dir/ssltui -> $tool_dir/ssltui/bin/ssltui"
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) say "note: $bin_dir is not on your PATH — run 'uv tool update-shell' or add it manually" ;;

@@ -1,35 +1,63 @@
+# Releases ssltui. Two stages, both driven by a merge to main:
+#
+#   1. release-please reads the conventional-commit subjects since the last tag
+#      and keeps a release PR open with the next version, the bumped
+#      pyproject.toml / ssltui/__init__.py and the CHANGELOG entry. A follow-up
+#      job refreshes uv.lock on that PR. Merging the PR is the decision to
+#      release; nothing else here tags anything.
+#   2. Merging it makes release-please tag and create the GitHub release; this
+#      run then builds the wheel/sdist, stamps the installer with the version,
+#      attaches everything to the release and publishes the installer to
+#      https://deploy.halicode.com/ssltui.sh. See docs/RELEASING.md.
 name: Release
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+# Never let two releases interleave; an in-flight run must finish rather than
+# be superseded -- it may already have tagged.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release-please:
+    name: Release PR / tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # tag and create the release
+      pull-requests: write   # open and update the release PR
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      released: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
       pr_branch: ${{ steps.release.outputs.pr && fromJSON(steps.release.outputs.pr).headBranchName || '' }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         id: release
         with:
+          # A release PR opened with GITHUB_TOKEN never triggers pr.yaml, so the
+          # one PR nobody hand-wrote would go unchecked. A PAT makes it come
+          # from a real account and CI runs on it. Falls back to GITHUB_TOKEN
+          # so the repo still releases before the secret is set.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
   # release-please bumps pyproject.toml and ssltui/__init__.py but not uv.lock;
   # refresh the lockfile on the release PR branch so it stays in sync.
   sync-lockfile:
+    name: Sync uv.lock on the release PR
     needs: release-please
     if: needs.release-please.outputs.pr_branch != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # push the lockfile commit to the release branch
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,25 +78,105 @@ jobs:
           git commit -m "chore: sync uv.lock with release version"
           git push
 
-  publish-assets:
+  artifacts:
+    name: Build, attach and publish
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.released == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # upload assets onto the release just created
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          # The tag, not main: main may already have moved on, and the
+          # artifacts have to match the version stamped in the release.
+          ref: ${{ needs.release-please.outputs.tag }}
+
       - name: Install uv
         uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
+
       - name: Build sdist and wheel
-        run: uv build
-      - name: Checksums
         run: |
-          cp install.sh dist/install.sh
-          cd dist && sha256sum * > SHA256SUMS
-      - name: Upload release assets
+          # Same commit in, same bytes out.
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          export SOURCE_DATE_EPOCH
+          uv build
+
+      - name: Stamp the installer
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" dist/* --clobber
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          # Stamp only the assignment: main() compares against the bare
+          # sentinel, and stamping that too would make the script think it was
+          # never stamped and install the latest release instead.
+          sed "/^STAMPED_VERSION=/s/@VERSION@/$VERSION/" install.sh > dist/install.sh
+          grep -q "^STAMPED_VERSION=\"$VERSION\"$" dist/install.sh
+          grep -qF '"$STAMPED_VERSION" != "@VERSION@"' dist/install.sh
+          sh -n dist/install.sh
+          (cd dist && sha256sum ssltui-*.whl ssltui-*.tar.gz install.sh > SHA256SUMS)
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          gh release upload "$TAG" \
+            dist/ssltui-*.whl dist/ssltui-*.tar.gz dist/install.sh dist/SHA256SUMS \
+            --clobber
+
+      - name: Publish the installer to deploy.halicode.com
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          # deploy.halicode.com is an R2 bucket of deploy scripts shared with
+          # other projects; only ssltui.sh is ours. It goes up after the
+          # release assets so the short URL never names a release that is not
+          # fully attached. Missing credentials fail the run rather than
+          # leaving the short URL on the previous version.
+          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID R2_BUCKET; do
+            eval "[ -n \"\$$v\" ]" || { echo "::error::$v is not set"; exit 1; }
+          done
+          # Pinned wrangler; --remote or it writes to a local emulation.
+          # text/plain so a browser shows the script; no-cache so the next
+          # curl gets the new release.
+          npx --yes wrangler@4.173.1 r2 object put "$R2_BUCKET/ssltui.sh" \
+            --remote --file dist/install.sh \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control no-cache
+
+      - name: Note how to install in the release body
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          # release-please writes the changelog; append the install snippet.
+          {
+            gh release view "$TAG" --json body --jq .body
+            cat <<NOTE
+
+          ---
+
+          ### Install
+
+          Latest release, for the current user (no root; needs \`openssl\`):
+
+          \`\`\`bash
+          curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
+          \`\`\`
+
+          This release specifically:
+
+          \`\`\`bash
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/$TAG/install.sh | sh
+          \`\`\`
+
+          Or with uv directly: \`uv tool install "ssltui[api] @ https://github.com/${{ github.repository }}/releases/download/$TAG/ssltui-$VERSION-py3-none-any.whl"\`.
+          Checksums: \`SHA256SUMS\`.
+          NOTE
+          } > body.md
+          gh release edit "$TAG" --notes-file body.md
