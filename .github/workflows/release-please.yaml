@@ -59,11 +59,11 @@ jobs:
     permissions:
       contents: write        # push the lockfile commit to the release branch
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.pr_branch }}
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
       - name: Refresh uv.lock
         run: uv lock
       - name: Commit lockfile if changed
@@ -86,14 +86,14 @@ jobs:
     permissions:
       contents: write        # upload assets onto the release just created
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The tag, not main: main may already have moved on, and the
           # artifacts have to match the version stamped in the release.
           ref: ${{ needs.release-please.outputs.tag }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.13"
 
