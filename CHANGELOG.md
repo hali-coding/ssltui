@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/hali-coding/ssltui/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* publish version-stamped installer to deploy.halicode.com ([20ae78b](https://github.com/hali-coding/ssltui/commit/20ae78b599fcabb37ee6e4a06daf89825cb3e931))
+* publish version-stamped installer to deploy.halicode.com ([85fbf28](https://github.com/hali-coding/ssltui/commit/85fbf2862b143dce6eb22a99091c4d8f1b83d1a9))
+
 ## [0.2.0](https://github.com/hali-coding/ssltui/compare/v0.1.0...v0.2.0) (2026-12-14)
 
 
