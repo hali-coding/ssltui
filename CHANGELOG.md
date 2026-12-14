@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/hali-coding/ssltui/compare/v0.3.0...v0.3.1) (2026-12-14)
+
+
+### Documentation
+
+* favour the deploy.halicode.com installer and refresh docs ([3558c61](https://github.com/hali-coding/ssltui/commit/3558c61f296f709da2da1e2bb8b123a5cb6d3aee))
+* favour the deploy.halicode.com installer and refresh docs ([ca24c67](https://github.com/hali-coding/ssltui/commit/ca24c675261060738a89dca4842ce4373aeaaa89))
+
 ## [0.3.0](https://github.com/hali-coding/ssltui/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
