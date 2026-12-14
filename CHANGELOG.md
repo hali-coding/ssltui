@@ -1,0 +1,9 @@
+# Changelog
+
+## [0.2.0](https://github.com/hali-coding/ssltui/compare/v0.1.0...v0.2.0) (2026-12-14)
+
+
+### Features
+
+* add release-please and one-line installer ([a7eaf54](https://github.com/hali-coding/ssltui/commit/a7eaf545183283c78b98d2ab253182b438daed35))
+* add release-please release process and one-line installer ([d6dbd2c](https://github.com/hali-coding/ssltui/commit/d6dbd2c8dddee07edf08e496ea07126bcec15220))
