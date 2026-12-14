@@ -238,9 +238,9 @@ Returns the CA's PEM-encoded certificate revocation list. The first CRL is
 created when the CA is initialised, so the list is available before anything has
 been revoked. Responds `404` only if `ca.crl` is missing.
 
-The file is a history: each revocation, and each refresh by `ssltui renew`,
-appends a new PEM block. **The last block is the current CRL.** Tools that read
-only the first block see the oldest one, so extract the last block for them.
+The response contains only the current CRL. The `ca.crl` file in the CA directory
+is a history: each revocation, and each refresh by `ssltui renew`, appends a new
+PEM block, so if you read the file directly, use the last block.
 
 ```bash
 curl -s -H "Authorization: Bearer $SSLTUI_API_TOKEN" \

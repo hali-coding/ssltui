@@ -7,8 +7,11 @@ helpers and is skipped where openssl is unavailable.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -289,3 +292,111 @@ def test_api_key_download_records_event(tmp_path: Path) -> None:
     downloads = [e for e in store.list_events(tmp_path) if e["type"] == "key_download"]
     assert downloads and downloads[-1]["cn"] == "app.local"
     assert downloads[-1]["method"] == "api"
+
+
+@openssl_required
+@pytest.mark.parametrize(
+    ("what", "to_file", "detail"),
+    [
+        ("key", True, "save"),
+        ("full", False, "stdout"),
+        ("cert", False, None),
+        ("chain", False, None),
+    ],
+)
+def test_cli_get_audits_key_access(
+    tmp_path: Path, what: str, to_file: bool, detail: str | None
+) -> None:
+    from ssltui.ca import init_ca, issue_cert
+
+    init_ca(tmp_path)
+    issue_cert(tmp_path, cn="app.local")
+    cmd = [sys.executable, "-m", "ssltui", "--dir", str(tmp_path)]
+    cmd += ["get", "--cn", "app.local", "--what", what]
+    if to_file:
+        cmd += ["--out", str(tmp_path / "out.pem")]
+    result = subprocess.run(
+        cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+
+    accesses = [
+        (e["cn"], e["method"], e["detail"])
+        for e in store.list_events(tmp_path)
+        if e["type"] == "key_download"
+    ]
+    assert accesses == ([("app.local", "cli", detail)] if detail else [])
+
+
+@openssl_required
+@flask_required
+def test_crl_endpoints_serve_only_current_crl(tmp_path: Path) -> None:
+    from ssltui.api import create_app
+    from ssltui.ca import init_ca, issue_cert, revoke_cert, run_openssl
+    from ssltui.config import crl_path
+
+    init_ca(tmp_path)
+    issue_cert(tmp_path, cn="app.local")
+    revoke_cert(tmp_path, "app.local")
+    assert crl_path(tmp_path).read_text().count("BEGIN X509 CRL") == 2
+
+    client = create_app(tmp_path, "tok").test_client()
+    for url in ("/api/v1/crl.pem", "/dashboard/ca/crl.pem"):
+        resp = client.get(url, headers={"Authorization": "Bearer tok"})
+        assert resp.status_code == 200
+        assert resp.data.count(b"BEGIN X509 CRL") == 1
+        text = run_openssl(["crl", "-noout", "-text"], input=resp.data)
+        assert b"Serial Number:" in text
+
+    crl_path(tmp_path).unlink()
+    resp = client.get("/api/v1/crl.pem", headers={"Authorization": "Bearer tok"})
+    assert resp.status_code == 404
+
+
+@flask_required
+def test_root_redirects_to_dashboard_without_token(tmp_path: Path) -> None:
+    from ssltui.api import create_app
+
+    client = create_app(tmp_path, "tok").test_client()
+    resp = client.get("/")
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/dashboard"
+    assert client.get("/api/v1/certs").status_code == 401
+
+
+@openssl_required
+def test_detail_screen_revoke_asks_for_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssltui import config
+    from ssltui.ca import init_ca, issue_cert
+    from ssltui.tui import CertDetailScreen, ConfirmScreen, MainScreen, SSLTuiApp
+
+    monkeypatch.setattr(config, "_override_dir", tmp_path)
+    init_ca(tmp_path)
+    issue_cert(tmp_path, cn="app.local")
+
+    async def _drive() -> None:
+        app = SSLTuiApp()
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, CertDetailScreen)
+
+            await pilot.press("x")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("n")
+            await pilot.pause()
+            assert isinstance(app.screen, CertDetailScreen)
+            assert store.get_cert(tmp_path, "app.local") is not None
+
+            await pilot.press("x")
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+            assert isinstance(app.screen, MainScreen)
+            assert store.get_cert(tmp_path, "app.local") is None
+
+    asyncio.run(_drive())

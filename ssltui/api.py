@@ -61,7 +61,7 @@ from ssltui.ca import (
     issue_cert,
     renew_cert,
 )
-from ssltui.renewal import days_until_expiry
+from ssltui.renewal import days_until_expiry, last_crl_pem
 
 
 def _resolve_token(root: Path) -> str:
@@ -1342,8 +1342,8 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
     def _auth():
         if request.path.startswith("/dashboard"):
             return  # dashboard uses session-based auth
-        if request.path == "/favicon.ico":
-            return  # static asset; no auth required
+        if request.path in ("/", "/favicon.ico"):
+            return  # redirect to the dashboard / static asset; no auth required
         auth = request.headers.get("Authorization", "")
         if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], token)):
             _log_invalid("invalid token")
@@ -1407,6 +1407,23 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
             mimetype="application/x-pem-file",
             as_attachment=True,
             download_name=download_name,
+        )
+
+    def _crl_response():
+        """Serve the current CRL only.
+
+        ca.crl accumulates every CRL ever issued, oldest first, and most tools
+        read just the first PEM block of a file.
+        """
+        crl = config.crl_path(root)
+        pem = last_crl_pem(crl) if crl.exists() else None
+        if pem is None:
+            abort(404, description="CRL not found")
+        return send_file(
+            io.BytesIO(pem + b"\n"),
+            mimetype="application/x-pem-file",
+            as_attachment=True,
+            download_name="ca.crl",
         )
 
     def _safe(cn: str) -> str:
@@ -1485,12 +1502,7 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
 
     @app.get("/api/v1/crl.pem")
     def download_crl():
-        crl = config.crl_path(root)
-        if not crl.exists():
-            abort(
-                404, description="CRL not found — no certificates have been revoked yet"
-            )
-        return _pem_response(crl, "ca.crl")
+        return _crl_response()
 
     # --- Dashboard auth helpers ---
 
@@ -1630,17 +1642,7 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
 
     @app.get("/dashboard/ca/crl.pem")
     def dashboard_crl_download():
-        crl = config.crl_path(root)
-        if not crl.exists():
-            abort(
-                404, description="CRL not found — no certificates have been revoked yet"
-            )
-        return send_file(
-            io.BytesIO(crl.read_bytes()),
-            mimetype="application/x-pem-file",
-            as_attachment=True,
-            download_name="ca.crl",
-        )
+        return _crl_response()
 
     # The full audit log (every issue/renew/revoke and key-download event) is
     # sensitive operational data, so — unlike the CA cert and CRL — it requires
