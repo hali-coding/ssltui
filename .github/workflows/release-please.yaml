@@ -41,10 +41,10 @@ jobs:
       - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
         id: release
         with:
-          # A release PR opened with GITHUB_TOKEN never triggers pr.yaml, so the
-          # one PR nobody hand-wrote would go unchecked. A PAT makes it come
-          # from a real account and CI runs on it. Falls back to GITHUB_TOKEN
-          # so the repo still releases before the secret is set.
+          # On a release PR opened with GITHUB_TOKEN, pr.yaml fails to start
+          # until someone re-runs it by hand. A PAT makes the PR come from a
+          # real account, so CI runs by itself. Falls back to GITHUB_TOKEN so
+          # the repo still releases before the secret is set.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
@@ -62,11 +62,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.pr_branch }}
+          persist-credentials: false   # only the push below gets the token
       - name: Install uv
         uses: astral-sh/setup-uv@v7
       - name: Refresh uv.lock
         run: uv lock
       - name: Commit lockfile if changed
+        env:
+          # Not only GITHUB_TOKEN, for the same reason as above: this commit
+          # becomes the head of the release PR, so CI has to start on it.
+          TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ needs.release-please.outputs.pr_branch }}
         run: |
           if git diff --quiet -- uv.lock; then
             echo "uv.lock already up to date"
@@ -76,7 +82,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add uv.lock
           git commit -m "chore: sync uv.lock with release version"
-          git push
+          git push "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" "HEAD:$BRANCH"
 
   artifacts:
     name: Build, attach and publish
