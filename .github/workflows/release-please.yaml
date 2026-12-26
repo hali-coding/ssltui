@@ -27,41 +27,29 @@ concurrency:
 
 jobs:
   release-please:
-    name: Release PR / tag
-    runs-on: ubuntu-latest
+    name: Release
+    # RELEASE_PLEASE_TOKEN makes the release PR come from a real account, so CI
+    # runs on it by itself. See docs/RELEASING.md.
+    uses: hali-coding/github-workflows/.github/workflows/release-please.yml@a91a9a8c48b8dd5755b175a6229a96f6183c0866 # v1.2.0
     permissions:
       contents: write        # tag and create the release
       pull-requests: write   # open and update the release PR
-    outputs:
-      released: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
-      pr_branch: ${{ steps.release.outputs.pr && fromJSON(steps.release.outputs.pr).headBranchName || '' }}
-    steps:
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
-        id: release
-        with:
-          # On a release PR opened with GITHUB_TOKEN, pr.yaml fails to start
-          # until someone re-runs it by hand. A PAT makes the PR come from a
-          # real account, so CI runs by itself. Falls back to GITHUB_TOKEN so
-          # the repo still releases before the secret is set.
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
+    secrets:
+      RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
 
   # release-please bumps pyproject.toml and ssltui/__init__.py but not uv.lock;
   # refresh the lockfile on the release PR branch so it stays in sync.
   sync-lockfile:
     name: Sync uv.lock on the release PR
     needs: release-please
-    if: needs.release-please.outputs.pr_branch != ''
+    if: needs.release-please.outputs.pr-branch != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write        # push the lockfile commit to the release branch
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-please.outputs.pr_branch }}
+          ref: ${{ needs.release-please.outputs.pr-branch }}
           persist-credentials: false   # only the push below gets the token
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -69,10 +57,10 @@ jobs:
         run: uv lock
       - name: Commit lockfile if changed
         env:
-          # Not only GITHUB_TOKEN, for the same reason as above: this commit
-          # becomes the head of the release PR, so CI has to start on it.
+          # Not only GITHUB_TOKEN, or CI would not start: this commit
+          # becomes the head of the release PR.
           TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          BRANCH: ${{ needs.release-please.outputs.pr_branch }}
+          BRANCH: ${{ needs.release-please.outputs.pr-branch }}
         run: |
           if git diff --quiet -- uv.lock; then
             echo "uv.lock already up to date"
