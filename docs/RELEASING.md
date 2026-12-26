@@ -41,9 +41,9 @@ The unstamped `install.sh` in the repository resolves the newest release from
   and **variable** `R2_BUCKET` (`deploy`). A release without them fails at the
   publish step rather than leaving the short URL on the old version.
 - Optional **secret** `RELEASE_PLEASE_TOKEN`: a PAT (contents + pull-requests:
-  write). PRs opened with the default `GITHUB_TOKEN` don't trigger `pr.yaml`,
-  so without it lint/tests never run on release PRs. The workflow falls back
-  to `GITHUB_TOKEN` when it isn't set.
+  write), used to open the release PR and to push `uv.lock` to it. Without it
+  the workflow falls back to `GITHUB_TOKEN`, and `pr.yaml` fails to start on
+  release PRs until you re-run it by hand. The same happens when it expires.
 
 ## Forcing a specific version
 
