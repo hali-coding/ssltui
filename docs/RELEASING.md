@@ -43,7 +43,8 @@ The unstamped `install.sh` in the repository resolves the newest release from
 - Optional **secret** `RELEASE_PLEASE_TOKEN`: a PAT (contents + pull-requests:
   write), used to open the release PR and to push `uv.lock` to it. Without it
   the workflow falls back to `GITHUB_TOKEN`, and `pr.yaml` fails to start on
-  release PRs until you re-run it by hand. The same happens when it expires.
+  release PRs until you re-run it by hand. There is no fallback for an
+  expired token: the release workflow fails until you renew it.
 
 ## Forcing a specific version
 
