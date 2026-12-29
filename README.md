@@ -211,8 +211,8 @@ ssltui renew --cert myapp.local
 ssltui issue --cn api.local --san www.api.local --san 10.0.0.1 --days 90
 ```
 
-Repeat `--san` for each name. Write IPv6 addresses with an explicit prefix, e.g.
-`--san IP:::1`. `--key-type rsa` selects RSA 4096 instead of EC P-384, and
+Repeat `--san` for each name. IPv4 and IPv6 addresses are recognised as such.
+`--key-type rsa` selects RSA 4096 instead of EC P-384, and
 `--days` defaults to 180 (maximum 825).
 
 ### Get the root CA certificate

@@ -54,6 +54,19 @@ def cert_dir(root: Path, cn: str) -> Path:
     return candidate
 
 
+def cert_file(root: Path, cn: str, name: str) -> Path:
+    """Path of *name* (cert.crt, cert.key or chain.crt) for *cn* under *root*.
+
+    Derived rather than read from the stored metadata, whose absolute paths go
+    stale when the data directory is moved.
+    """
+    return cert_dir(root, cn) / name
+
+
+def lock_path(root: Path) -> Path:
+    return root / ".lock"
+
+
 def crl_path(root: Path) -> Path:
     return root / "ca.crl"
 
@@ -105,6 +118,23 @@ def validate_cn(cn: str) -> str:
 def _safe_cn(cn: str) -> str:
     """Map a CN to a safe filesystem name."""
     return cn.replace("*", "wildcard").replace("/", "_")
+
+
+def same_cert_dir(cn: str, other: str) -> bool:
+    """True if two different CNs would share a directory (``*.x``/``wildcard.x``)."""
+    return cn != other and _safe_cn(cn) == _safe_cn(other)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Write *data* to *path* with mode 0600, never exposing it more widely.
+
+    The mode is applied before any content is written, also when the file
+    already exists with looser permissions.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(data)
 
 
 # A name-suffix policy is a plain dotted DNS label sequence (no wildcard, no

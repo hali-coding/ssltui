@@ -33,8 +33,8 @@ Press **n** to open the issue form:
 
 - **CN** — the primary hostname, e.g. `myapp.local` or `*.myapp.local`
 - **SANs** — additional names, space or comma-separated: DNS names and IP addresses.
-  The CN is always included automatically. Write IPv6 addresses with an explicit
-  prefix, e.g. `IP:::1`.
+  The CN is always included automatically. IPv4 and IPv6
+  addresses are recognised as such.
 - **Validity** — days, default 180, maximum 825. The form asks for confirmation
   at 200 days or more, because browsers may reject longer-lived certificates.
 - **Key type** — EC P-384 (default) or RSA 4096
