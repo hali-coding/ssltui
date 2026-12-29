@@ -17,7 +17,8 @@ A simple Flask API and dashboard mode is also available for issuing and download
 | TUI | `textual` |
 | Cryptography / cert generation | `ssl`, `subprocess` → `openssl` CLI |
 | Scheduling / renewal | `cron` entry + headless CLI mode |
-| Config persistence | `sqlite` (stdlib) |
+| Config persistence | `sqlite` (stdlib); `storage.json` for S3 mode |
+| S3 storage (optional) | `urllib`, `hashlib`, `hmac` (stdlib) + `openssl enc` |
 | Subprocess management | `subprocess` (stdlib) |
 | Linting | `ruff` |
 
@@ -58,7 +59,7 @@ Use only post-2020 cipher suites. Minimum TLS 1.2, prefer TLS 1.3.
 
 - For public SSL recommend the user uses [Let's Encrypt](https://letsencrypt.org/) or a commercial CA. This tool is intended for local development and private networks only.
 
-- The CA root key is generated unencrypted (no passphrase support). The CA is not intended for production use, and the user should be aware of the security implications of using a local CA.
+- The CA root key is stored unencrypted in the data dir. A passphrase only protects the copy in S3 mode. The CA is not intended for production use, and the user should be aware of the security implications of using a local CA.
 
 - At init, allow the user to optionally restrict the CN/SAN name suffix (e.g. `.local`). The input is presented but can be bypassed (blank = unrestricted). The policy is stored in the `meta` table (`name_suffix`, normalised by `config.normalize_name_suffix`) and enforced in `ca.issue_cert` — the single chokepoint all modes funnel through — against the CN and every DNS SAN (IP SANs exempt). It is fixed at init time.
 
@@ -145,7 +146,8 @@ Tables: `certs` (CN → metadata JSON), `revoked` (serial → JSON), `events`
 server_fqdn, an optional `name_suffix` CN/SAN policy, and a `version` counter
 the dashboard/TUI watchers poll to refresh).
 
-Events record lifecycle actions (`issue`, `renew`, `revoke`) and every private
+Events record lifecycle actions (`issue`, `renew`, `revoke`, and `restore` in S3
+mode) and every private
 **key access** (`key_download`), plus rejected API requests (`invalid_request`),
 each tagged with the originating `method`
 (`api` / `tui` / `cli` / `cron`). The events table is the system of record for
@@ -189,7 +191,7 @@ Cron entry (printed by `install.sh`, added by the user with `crontab -e`):
 0 3 * * * $HOME/.local/bin/ssltui renew >> $HOME/.local/share/ssltui/renewal.log 2>&1
 ```
 
-Renewal threshold: renew if cert expires within 30 days (configurable). The `renew` command must be fully non-interactive and safe to run as a cron job with no TTY.
+Renewal threshold: renew if cert expires within 30 days (configurable). The `renew` command must be safe to run as a cron job with no TTY: it never prompts there. In S3 mode with encryption it asks for the passphrase only in a terminal; cron needs a passphrase file (`ssltui s3 unattended`).
 
 
 ## Releases and installation
@@ -217,17 +219,17 @@ Renewal threshold: renew if cert expires within 30 days (configurable). The `ren
 
 ## Infrastructure Requirements
 
-- Linux host with Python 3.11+ and OpenSSL installed.
+- Linux host with Python 3.12+ and OpenSSL installed.
 - Use `uv` for environment isolation.
 - Do not require sudo or root privileges — the CA is intended for local development use only
 
 ## Coding Conventions
 
-- Python 3.11+ minimum (uses `tomllib`, `match` statements acceptable).
+- Python 3.12+ minimum (uses `tomllib`, `match` statements acceptable).
 - Minimal dependencies: standard library, plus `textual` (TUI) and an optional `flask` extra (API/dashboard). No third-party cryptography library — all key/cert work goes through the `openssl` CLI.
 - All `openssl` calls go through a single `openssl.run_openssl(args, input=None, secret=None)` helper that captures stderr and raises a typed `CAError` on non-zero exit.
 - Textual layout uses a screen stack: each screen is a `Screen`/`ModalScreen` subclass that builds its widgets in `compose()`, declares `BINDINGS`, and responds via `on_*` event handlers and `action_*` methods. Navigation is `push_screen` / `pop_screen` (dismiss).
-- Secrets (private keys) are never logged or printed to stdout in any mode.
+- Secrets (private keys, passphrases, S3 credentials) are never logged or printed. The one exception is `ssltui get --what key|full`, which prints the key the user asked for and records it in the audit log.
 - File permissions enforced immediately after write: keys → 0o600, certs → 0o644, directories → 0o700.
 
 ## TUI features

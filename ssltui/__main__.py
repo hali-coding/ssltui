@@ -85,7 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "What to retrieve: cert (leaf cert), key (private key), "
-            "chain (leaf + CA bundle), full (cert + key + chain concatenated). "
+            "chain (leaf + CA bundle), full (chain + key concatenated). "
             "Default: cert"
         ),
     )

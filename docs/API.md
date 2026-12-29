@@ -71,7 +71,7 @@ Metadata endpoints return objects of this shape:
   "cn": "api.test.local",
   "sans": ["DNS:api.test.local", "DNS:web.test.local", "IP:10.0.0.15"],
   "key_type": "ec",
-  "serial": "1A2B3C4D5E6F",
+  "serial": "0C",
   "issued": "2026-06-14T09:30:00+00:00",
   "expiry": "Jul 14 09:30:00 2026 GMT",
   "validity_days": 30,
@@ -177,7 +177,8 @@ curl -s -H "Authorization: Bearer $SSLTUI_API_TOKEN" \
 POST /api/v1/certs/<cn>/renew
 ```
 
-Re-issues the certificate, preserving its key type and SANs. Returns `200` with
+Re-issues the certificate with a new private key, preserving its key type, SANs
+and validity period. Download the key again along with the certificate. Returns `200` with
 the refreshed [metadata object](#certificate-metadata-object) (new serial and
 expiry). Unknown CNs return `404`.
 
@@ -246,6 +247,21 @@ PEM block, so if you read the file directly, use the last block.
 curl -s -H "Authorization: Bearer $SSLTUI_API_TOKEN" \
   -o ca.crl \
   http://127.0.0.1:8080/api/v1/crl.pem
+```
+
+The same list is available without a token at `/dashboard/ca/crl.pem`.
+
+### Download the root CA certificate
+
+```
+GET /dashboard/ca/ca.crt
+```
+
+This path is outside `/api/v1` and needs no token, so clients can fetch the
+certificate before they trust the server.
+
+```bash
+curl -s -o local-ca.crt http://127.0.0.1:8080/dashboard/ca/ca.crt
 ```
 
 ## Error responses
