@@ -30,7 +30,7 @@ curl -fsSL https://deploy.halicode.com/ssltui.sh | sh
 
 You need a Linux host (WSL2 on Windows works) with `openssl` and either `curl`
 or `wget` (`wget -qO- https://deploy.halicode.com/ssltui.sh | sh`). The installer takes care of the rest: it installs
-[uv](https://docs.astral.sh/uv/) if it is missing (uv fetches Python 3.11+ when
+[uv](https://docs.astral.sh/uv/) if it is missing (uv fetches Python 3.12+ when
 the system has none), then the latest release of `ssltui`, including the
 API/dashboard extra.
 
@@ -89,6 +89,9 @@ API, or cron renewal — must use names under that suffix; the CN and all DNS SA
 are validated at issue time (IP SANs are exempt). Leave the field blank to allow
 any name. See [TUI.md](docs/TUI.md) for details.
 
+The root CA is valid for 3 years and cannot be renewed. After that, create a new CA
+and trust it on your machines again.
+
 ## Data directory
 
 Certificates and keys are stored in `~/.local/share/ssltui/` by default.
@@ -125,14 +128,31 @@ there is currently no way to switch directories at runtime from within the TUI.
 │       ├── cert.crt    # signed leaf certificate
 │       ├── cert.key    # leaf private key (0600)
 │       └── chain.crt   # leaf + CA bundled
-└── renewal.log
+├── .lock           # held while certs or the CRL change (empty)
+└── renewal.log     # written by the cron job, if you add it
 ```
+
+[S3 mode](#keeping-the-ca-in-s3) adds `storage.json`, `s3_credentials.json` (0600)
+and `s3_state.json`.
 
 Cert and key material stays as flat PEM files under `certs/<cn>/`; all
 metadata — the cert index, revocation list, an append-only event log, and the
 serial / CRL-number counters — lives in the single SQLite database `ca.db`.
-It runs in WAL mode so the TUI, the cron `renew` job, and the Flask API can
-read and write concurrently without explicit file locking.
+The TUI, the cron `renew` job and the API can run at the same time: changes to
+certs and the CRL take turns through a lock file, and the database runs in WAL
+mode so reading never waits.
+
+### Keeping the CA in S3
+
+The CA is local by default. Optionally, an S3-compatible bucket (Cloudflare R2,
+MinIO, AWS S3) can be the main store, so several machines can share one CA:
+
+```bash
+ssltui s3 setup --endpoint https://<account>.r2.cloudflarestorage.com --bucket my-bucket
+```
+
+What goes to the bucket is encrypted with a passphrase unless you turn that off.
+See [S3.md](docs/S3.md).
 
 ## Using the TUI
 
@@ -152,7 +172,7 @@ After creating your CA, get the root certificate in any of these ways:
 - **From the command line** — `ssltui getroot --out local-ca.crt`.
 - **In the TUI** — press **c** to view the root certificate PEM, then **y** to
   copy it to the clipboard or **s** to save it to a file.
-- **From the dashboard** — if the API server is running, click **↓ CA cert** in
+- **From the dashboard** — if the API server is running, click **↓ Root CA cert** in
   the status bar to download `ca.crt`, or fetch `/dashboard/ca/ca.crt` directly;
   it needs no token. The dashboard never serves private keys.
 
@@ -183,6 +203,9 @@ Import-Certificate -FilePath "local-ca.crt" -CertStoreLocation Cert:\LocalMachin
 
 ## Headless / cron mode
 
+Everything except creating a CA and revoking certificates can be done from the
+command line. Those two are only in the TUI.
+
 ### Print expiry status
 
 ```bash
@@ -205,6 +228,9 @@ Renew a specific cert by CN:
 ssltui renew --cert myapp.local
 ```
 
+`renew` exits with 1 if a certificate could not be renewed. The old one then stays
+in place, and the next run tries again.
+
 ### Issue non-interactively
 
 ```bash
@@ -214,6 +240,9 @@ ssltui issue --cn api.local --san www.api.local --san 10.0.0.1 --days 90
 Repeat `--san` for each name. IPv4 and IPv6 addresses are recognised as such.
 `--key-type rsa` selects RSA 4096 instead of EC P-384, and
 `--days` defaults to 180 (maximum 825).
+
+If the name already has a certificate, `issue` replaces it without asking and does
+not revoke the old one. The TUI and the API refuse instead.
 
 ### Get the root CA certificate
 
@@ -248,7 +277,7 @@ or `full` (chain + key concatenated).
 ssltui audit   # every recorded event, oldest first
 ```
 
-The log covers certificate issue, renewal and revocation, every private key
+The log covers certificate issue, renewal and revocation, S3 restores, every private key
 access (API, TUI and `ssltui get`), and rejected API requests.
 
 ### Cron entry
@@ -260,7 +289,10 @@ installer prints:
 0 3 * * * $HOME/.local/bin/ssltui renew >> $HOME/.local/share/ssltui/renewal.log 2>&1
 ```
 
-The same run also refreshes the CRL when it is close to expiry.
+The same run also refreshes the CRL, which is valid for 30 days, when it is close
+to expiry. If the CA is kept
+in S3 with encryption, cron also needs a
+[passphrase file](docs/S3.md#unattended-use).
 
 ## API mode
 
@@ -462,7 +494,7 @@ To work on `ssltui`, or run unreleased code, use a git checkout. You need
 ```bash
 git clone https://github.com/hali-coding/ssltui.git
 cd ssltui
-uv sync --all-extras   # Python 3.11+, textual, Flask, Ruff and pytest in .venv
+uv sync --all-extras   # Python 3.12+, textual, Flask, Ruff and pytest in .venv
 uv run ssltui          # run the checkout
 ```
 
@@ -487,6 +519,10 @@ Run the tests (the TUI tests are skipped if `tmux` is not installed):
 ```bash
 uv run pytest
 ```
+
+The S3 tests use a small in-memory server, and CI also runs them against MinIO. To run them against a real service,
+set `SSLTUI_TEST_S3_ENDPOINT`, `SSLTUI_TEST_S3_BUCKET`, `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`. They only touch `ssltui-test/` in that bucket.
 
 CI runs the same `ruff check`, `ruff format --check`, and `pytest` on every pull
 request against `main` (see [.github/workflows/pr.yaml](.github/workflows/pr.yaml)).

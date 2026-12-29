@@ -8,7 +8,7 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
    titles (squash merges use the PR title):
    - `fix: …` → patch bump
    - `feat: …` → minor bump
-   - `feat!: …` or a `BREAKING CHANGE:` footer → major bump (minor while < 1.0)
+   - `feat!: …` or a `BREAKING CHANGE:` footer → major bump (also below 1.0, so it releases 1.0.0)
    - `docs:`, `chore:`, `ci:`, `test:`, `build(deps):` → no release on their own
 2. On every push to `main`, the **Release** workflow
    (`.github/workflows/release-please.yaml`) opens or updates a release PR

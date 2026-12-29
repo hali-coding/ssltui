@@ -64,6 +64,7 @@ from ssltui.ca import (
     renew_cert,
 )
 from ssltui.renewal import days_until_expiry, last_crl_pem
+from ssltui.storage import StorageError
 
 
 def _resolve_token(root: Path) -> str:
@@ -1527,6 +1528,8 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
             )
         except CertExistsError as exc:
             abort(409, description=str(exc))
+        except StorageError as exc:
+            abort(503, description=str(exc))
         except (CAError, ValueError) as exc:
             abort(400, description=str(exc))
         return jsonify(meta), 201  # type: ignore[return-value]
@@ -1540,6 +1543,8 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
         _entry_or_404(cn)
         try:
             meta = renew_cert(root, cn, method="api")
+        except StorageError as exc:
+            abort(503, description=str(exc))
         except CAError as exc:
             abort(400, description=str(exc))
         return jsonify(meta)  # type: ignore[return-value]

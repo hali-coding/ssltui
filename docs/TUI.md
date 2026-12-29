@@ -9,6 +9,10 @@ ssltui
 On first launch the CA is uninitialised. Press **i** or click **Init CA** to
 create a root CA, then **n** to issue your first certificate.
 
+If the CA is [kept in S3](S3.md) with encryption, `ssltui` first asks for the
+passphrase, unless a passphrase file is set up. Press Enter to skip it and only
+view certificates.
+
 ## Initialising the CA
 
 Press **i** to open the Init CA form:
@@ -65,7 +69,7 @@ SAN that falls outside it.
 | `x` | Revoke and delete the selected certificate |
 | `t` | View the API bearer token |
 | `a` | Export the audit log (CSV) |
-| `r` | Refresh table |
+| `r` | Refresh the table; in S3 mode, also fetch changes from other machines |
 | `q` | Quit |
 | `↑ ↓` | Navigate certificate list |
 | `Enter` | Open certificate detail |
@@ -86,7 +90,7 @@ work against another CA.
 
 | Key | Action |
 |-----|--------|
-| `y` | Copy PEM to clipboard (OSC 52 — works in Windows Terminal) |
+| `y` | Copy PEM to clipboard (OSC 52 — works in Windows Terminal). While the private key is shown, copies only the key |
 | `k` | Toggle the private key into/out of the view (leaf certs only; each reveal, copy, or save while showing the key is recorded as a `key_download` audit event) |
 | `s` | Save PEM to a file (prompts for path) — includes the key if it's currently shown |
 | `q` / `Esc` | Back |

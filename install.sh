@@ -108,7 +108,7 @@ main() {
     fi
 
     say "installing ssltui $version"
-    uv tool install --force --python '>=3.11' "$spec"
+    uv tool install --force --python '>=3.12' "$spec"
 
     tool_dir=$(uv tool dir 2>/dev/null || printf '%s' "$HOME/.local/share/uv/tools")
     bin_dir=$(uv tool dir --bin 2>/dev/null || printf '%s' "$HOME/.local/bin")

@@ -6,28 +6,27 @@ logged or printed.
 
 from __future__ import annotations
 
-import fcntl
 import ipaddress
 import os
 import secrets
 import shutil
 import socket
-import subprocess
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ssltui import config
+from ssltui import config, storage
+from ssltui.openssl import CAError, run_openssl
 
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
 
 
-class CAError(Exception):
-    """Raised when an openssl command fails or the CA is in an invalid state."""
+class CertChangedError(CAError):
+    """Raised when a cert is no longer the one the caller wanted to renew."""
 
 
 class CertExistsError(CAError):
@@ -35,21 +34,8 @@ class CertExistsError(CAError):
 
 
 # ---------------------------------------------------------------------------
-# Low-level openssl wrapper
+# Locking
 # ---------------------------------------------------------------------------
-
-
-def run_openssl(args: list[str], input: bytes | None = None) -> bytes:
-    """Run openssl with *args*, return stdout bytes, raise CAError on failure."""
-    cmd = ["openssl"] + args
-    result = subprocess.run(
-        cmd,
-        input=input,
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        raise CAError(result.stderr.decode(errors="replace").strip())
-    return result.stdout
 
 
 @contextmanager
@@ -60,9 +46,11 @@ def _ca_lock(root: Path) -> Iterator[None]:
     leave a key that does not match its cert, a renewal can bring back a cert
     that is being revoked, and two revocations can publish a CRL that lacks one
     of them. Works across processes and threads; not re-entrant.
+
+    The body also runs in a storage transaction: with S3 as the main store it
+    starts from the latest state and is undone if the result cannot be uploaded.
     """
-    with open(config.lock_path(root), "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    with storage.locked(root), storage.backend(root).transaction():
         yield
 
 
@@ -119,6 +107,12 @@ def init_ca(
         except ValueError as exc:
             raise CAError(str(exc)) from exc
         _enforce_name_suffix(name_suffix, server_fqdn, _build_san_list(server_fqdn, []))
+
+    if storage.is_remote(root):
+        raise CAError(
+            "This data directory keeps its CA in S3. Run 'ssltui s3 disable' "
+            "before creating a new CA here."
+        )
 
     key_path = config.ca_key_path(root)
     cert_path = config.ca_cert_path(root)
@@ -386,8 +380,13 @@ def _installed(staging: Path, cert_dir: Path) -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-def renew_cert(root: Path, cn: str, method: str = "tui") -> dict:
+def renew_cert(
+    root: Path, cn: str, method: str = "tui", serial: str | None = None
+) -> dict:
     """Re-issue a cert for *cn*, preserving its key type and SANs.
+
+    With *serial*, only if that is still the current cert: otherwise raises
+    CertChangedError, because someone else renewed or revoked it meanwhile.
 
     If this fails, the existing cert, key and index entry stay as they were, so
     the next run tries again.
@@ -398,7 +397,11 @@ def renew_cert(root: Path, cn: str, method: str = "tui") -> dict:
     with _ca_lock(root):
         entry = get_cert(root, cn)
         if entry is None:
+            if serial is not None:
+                raise CertChangedError("no longer exists")
             raise CAError(f"No cert found for CN={cn!r}.")
+        if serial is not None and entry["serial"] != serial:
+            raise CertChangedError("already renewed")
         return _issue(
             root,
             cn=entry["cn"],

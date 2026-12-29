@@ -313,3 +313,128 @@ def get_version(root: Path) -> int:
     with _connect(root) as conn:
         row = conn.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
     return int(row["value"]) if row else 0
+
+
+# ---------------------------------------------------------------------------
+# Whole-database copies (used by storage backends that keep the CA elsewhere)
+# ---------------------------------------------------------------------------
+
+# Events tied to a cert change. They only hold if that change was stored, unlike
+# the rest (key downloads, rejected requests), which happened regardless.
+_CHANGE_EVENTS = ("issue", "renew", "revoke", "restore")
+
+
+def last_event_id(root: Path) -> int:
+    if not _exists(root):
+        return 0
+    with _connect(root) as conn:
+        return conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+
+
+def export_db(root: Path, dest: Path) -> int:
+    """Write a consistent single-file copy to *dest*; return its last event id.
+
+    Raises sqlite3.DatabaseError if the database is damaged, so that a bad copy
+    never replaces a good one.
+    """
+    with _connect(root) as conn:
+        copy = sqlite3.connect(dest)
+        try:
+            conn.backup(copy)
+            copy.execute("PRAGMA journal_mode=DELETE")
+            check = copy.execute("PRAGMA quick_check").fetchone()[0]
+            if check != "ok":
+                raise sqlite3.DatabaseError(f"ca.db is damaged: {check}")
+            return copy.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+        finally:
+            copy.close()
+
+
+def import_db(root: Path, src: Path, after_event_id: int) -> int:
+    """Replace the contents of the live database with those of *src*.
+
+    Returns the last event id in *src*.
+
+    Done in one transaction on the live file, so open readers stay valid. Local
+    events newer than *after_event_id* are carried over, except those about cert
+    changes that *src* does not have.
+    """
+    with _connect(root) as conn:
+        conn.execute("ATTACH DATABASE ? AS src", (str(src),))
+        conn.execute("BEGIN IMMEDIATE")
+        marks = ",".join("?" * len(_CHANGE_EVENTS))
+        carried = conn.execute(
+            "SELECT ts, type, cn, method, detail FROM main.events "
+            f"WHERE id > ? AND type NOT IN ({marks}) ORDER BY id",
+            (after_event_id, *_CHANGE_EVENTS),
+        ).fetchall()
+        version = _max_meta(conn, "version")
+        for table in ("certs", "revoked", "events", "meta"):
+            conn.execute(f"DELETE FROM main.{table}")
+            conn.execute(f"INSERT INTO main.{table} SELECT * FROM src.{table}")
+        conn.executemany(
+            "INSERT INTO main.events (ts, type, cn, method, detail) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [tuple(row) for row in carried],
+        )
+        _localise_paths(conn, root)
+        _set_meta(conn, "version", version + 1)
+        return conn.execute("SELECT COALESCE(MAX(id), 0) FROM src.events").fetchone()[0]
+
+
+def import_older_db(root: Path, src: Path) -> None:
+    """Bring back the certs of an earlier copy without undoing history.
+
+    Revocations and events are kept, and the counters never go back, so no serial
+    or CRL number is used twice. Certs revoked since then stay revoked.
+    """
+    with _connect(root) as conn:
+        conn.execute("ATTACH DATABASE ? AS src", (str(src),))
+        conn.execute("BEGIN IMMEDIATE")
+        counters = {k: _max_meta(conn, k) for k in ("version", "serial", "crl_number")}
+        conn.execute("INSERT OR IGNORE INTO main.revoked SELECT * FROM src.revoked")
+        for table in ("certs", "meta"):
+            conn.execute(f"DELETE FROM main.{table}")
+            conn.execute(f"INSERT INTO main.{table} SELECT * FROM src.{table}")
+        revoked = {r[0] for r in conn.execute("SELECT serial FROM main.revoked")}
+        for row in conn.execute("SELECT cn, data FROM main.certs").fetchall():
+            if str(json.loads(row["data"])["serial"]) in revoked:
+                conn.execute("DELETE FROM main.certs WHERE cn = ?", (row["cn"],))
+        _localise_paths(conn, root)
+        for key, value in counters.items():
+            _set_meta(conn, key, value)
+        _bump_version(conn)
+
+
+def _max_meta(conn: sqlite3.Connection, key: str) -> int:
+    """The higher of an integer setting in the live and the attached database."""
+    return conn.execute(
+        "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM ("
+        "SELECT value FROM main.meta WHERE key = :key "
+        "UNION ALL SELECT value FROM src.meta WHERE key = :key)",
+        {"key": key},
+    ).fetchone()[0]
+
+
+def _set_meta(conn: sqlite3.Connection, key: str, value: int) -> None:
+    conn.execute(
+        "INSERT INTO main.meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+
+
+def _localise_paths(conn: sqlite3.Connection, root: Path) -> None:
+    """Point the stored file paths at *root*: the copy may be another machine's."""
+    for row in conn.execute("SELECT cn, data FROM main.certs").fetchall():
+        data = json.loads(row["data"])
+        for key, name in (
+            ("cert", "cert.crt"),
+            ("key", "cert.key"),
+            ("chain", "chain.crt"),
+        ):
+            data[key] = str(config.cert_file(root, row["cn"], name))
+        conn.execute(
+            "UPDATE main.certs SET data = ? WHERE cn = ?",
+            (json.dumps(data), row["cn"]),
+        )

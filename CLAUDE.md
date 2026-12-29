@@ -17,7 +17,8 @@ A simple Flask API and dashboard mode is also available for issuing and download
 | TUI | `textual` |
 | Cryptography / cert generation | `ssl`, `subprocess` → `openssl` CLI |
 | Scheduling / renewal | `cron` entry + headless CLI mode |
-| Config persistence | `sqlite` (stdlib) |
+| Config persistence | `sqlite` (stdlib); `storage.json` for S3 mode |
+| S3 storage (optional) | `urllib`, `hashlib`, `hmac` (stdlib) + `openssl enc` |
 | Subprocess management | `subprocess` (stdlib) |
 | Linting | `ruff` |
 
@@ -58,7 +59,7 @@ Use only post-2020 cipher suites. Minimum TLS 1.2, prefer TLS 1.3.
 
 - For public SSL recommend the user uses [Let's Encrypt](https://letsencrypt.org/) or a commercial CA. This tool is intended for local development and private networks only.
 
-- The CA root key is generated unencrypted (no passphrase support). The CA is not intended for production use, and the user should be aware of the security implications of using a local CA.
+- The CA root key is stored unencrypted in the data dir. A passphrase only protects the copy in S3 mode. The CA is not intended for production use, and the user should be aware of the security implications of using a local CA.
 
 - At init, allow the user to optionally restrict the CN/SAN name suffix (e.g. `.local`). The input is presented but can be bypassed (blank = unrestricted). The policy is stored in the `meta` table (`name_suffix`, normalised by `config.normalize_name_suffix`) and enforced in `ca.issue_cert` — the single chokepoint all modes funnel through — against the CN and every DNS SAN (IP SANs exempt). It is fixed at init time.
 
@@ -82,6 +83,7 @@ ssltui status                       # print expiry table, exit 0 if all ok
 ssltui get --cn foo.local --what cert  # print/save a cert, key, chain, or full bundle
 ssltui getroot                      # print the root CA certificate (PEM) to stdout
 ssltui audit                        # print the full stored event log
+ssltui s3 setup|status|sync|...     # keep the CA in S3-compatible storage
 ```
 
 Subcommands, not `--flag` forms — `--dir PATH` (data dir override) is the only
@@ -115,6 +117,9 @@ $SSLTUI_DIR/
 ├── api_token       # generated API/dashboard bearer token (chmod 600)
 ├── .lock           # lock file for cert and CRL changes (empty)
 ├── renewal.log     # output of the cron renewal job, if configured
+├── storage.json    # S3 mode only: bucket settings (absent = local)
+├── s3_credentials.json  # S3 mode only: access keys (chmod 600)
+├── s3_state.json   # S3 mode only: which snapshot this copy matches
 └── ca.crl          # CRL history (PEM; created at init, a new block is appended on
                     # each revocation and by `renew` near expiry; last block is current)
 ```
@@ -141,11 +146,42 @@ Tables: `certs` (CN → metadata JSON), `revoked` (serial → JSON), `events`
 server_fqdn, an optional `name_suffix` CN/SAN policy, and a `version` counter
 the dashboard/TUI watchers poll to refresh).
 
-Events record lifecycle actions (`issue`, `renew`, `revoke`) and every private
+Events record lifecycle actions (`issue`, `renew`, `revoke`, and `restore` in S3
+mode) and every private
 **key access** (`key_download`), plus rejected API requests (`invalid_request`),
 each tagged with the originating `method`
 (`api` / `tui` / `cli` / `cron`). The events table is the system of record for
 the dashboard and TUI live activity logs.
+
+### Storage backends (`storage.py`)
+
+The data dir always holds a complete, usable copy of the CA, so readers keep
+opening plain files. A backend only decides what happens around a change:
+`ca._ca_lock` takes the `flock` and enters `storage.backend(root).transaction()`.
+**Every change to certs or the CRL must go through `_ca_lock`.**
+
+- `LocalBackend` (default, no `storage.json`): does nothing.
+- `S3Backend` (`s3store.py`): pulls if the bucket is ahead, runs the change, then
+  uploads. If anything fails, the data dir is put back as it was. Always call this
+  mode `s3`; Cloudflare R2 is one of the services it works with.
+
+Design of S3 mode, details in `docs/S3.md`:
+
+- One change = one immutable snapshot of the whole CA (`bundle.py`) plus a
+  conditional PUT of `head.json` (`If-Match`). That PUT is the only commit point.
+- Encryption (`vault.py`) is on unless `--no-encryption`. scrypt locks a random
+  data key; `openssl enc` AES-256-CTR plus HMAC-SHA256 from the stdlib encrypts
+  the data, because `openssl enc` has no AEAD mode. Secrets reach openssl on a
+  file descriptor, never in argv. The whole snapshot is encrypted, because cert
+  file names would reveal the hosts.
+- A machine set up with encryption refuses an unencrypted CA, a changed
+  `head.json`, and a state older than its own copy.
+- The live `ca.db` is replaced inside one SQLite transaction (`store.import_db`),
+  never by swapping the file under open readers.
+- Events written outside `_ca_lock` (`key_download`, `invalid_request`) stay local
+  until the next change or `flush()`, and survive a pull.
+- `s3.py` is a small SigV4 client on `urllib`, so S3 needs no extra dependency.
+- `StorageError` is a `CAError`; the API maps it to 503.
 
 ## Renewal
 
@@ -155,7 +191,7 @@ Cron entry (printed by `install.sh`, added by the user with `crontab -e`):
 0 3 * * * $HOME/.local/bin/ssltui renew >> $HOME/.local/share/ssltui/renewal.log 2>&1
 ```
 
-Renewal threshold: renew if cert expires within 30 days (configurable). The `renew` command must be fully non-interactive and safe to run as a cron job with no TTY.
+Renewal threshold: renew if cert expires within 30 days (configurable). The `renew` command must be safe to run as a cron job with no TTY: it never prompts there. In S3 mode with encryption it asks for the passphrase only in a terminal; cron needs a passphrase file (`ssltui s3 unattended`).
 
 
 ## Releases and installation
@@ -183,17 +219,17 @@ Renewal threshold: renew if cert expires within 30 days (configurable). The `ren
 
 ## Infrastructure Requirements
 
-- Linux host with Python 3.11+ and OpenSSL installed.
+- Linux host with Python 3.12+ and OpenSSL installed.
 - Use `uv` for environment isolation.
 - Do not require sudo or root privileges — the CA is intended for local development use only
 
 ## Coding Conventions
 
-- Python 3.11+ minimum (uses `tomllib`, `match` statements acceptable).
+- Python 3.12+ minimum (uses `tomllib`, `match` statements acceptable).
 - Minimal dependencies: standard library, plus `textual` (TUI) and an optional `flask` extra (API/dashboard). No third-party cryptography library — all key/cert work goes through the `openssl` CLI.
-- All `openssl` calls go through a single `ca.run_openssl(args, input=None)` helper that captures stderr and raises a typed `CAError` on non-zero exit.
+- All `openssl` calls go through a single `openssl.run_openssl(args, input=None, secret=None)` helper that captures stderr and raises a typed `CAError` on non-zero exit.
 - Textual layout uses a screen stack: each screen is a `Screen`/`ModalScreen` subclass that builds its widgets in `compose()`, declares `BINDINGS`, and responds via `on_*` event handlers and `action_*` methods. Navigation is `push_screen` / `pop_screen` (dismiss).
-- Secrets (private keys) are never logged or printed to stdout in any mode.
+- Secrets (private keys, passphrases, S3 credentials) are never logged or printed. The one exception is `ssltui get --what key|full`, which prints the key the user asked for and records it in the audit log.
 - File permissions enforced immediately after write: keys → 0o600, certs → 0o644, directories → 0o700.
 
 ## TUI features

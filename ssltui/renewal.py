@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from ssltui import config, store
-from ssltui.ca import CAError, renew_cert
+from ssltui.ca import CAError, CertChangedError, renew_cert
+from ssltui.storage import StorageConflictError
 
 
 def parse_expiry(expiry_str: str) -> datetime:
@@ -42,9 +44,17 @@ def renew_all(
     results = []
     for cert in certs_expiring_within(root, threshold_days):
         cn = cert["cn"]
+        # With S3 storage, another machine's cron job may be renewing the same
+        # certs right now, so renew only the cert listed as due.
+        renew = partial(renew_cert, root, cn, method="cron", serial=cert["serial"])
         try:
-            renew_cert(root, cn, method="cron")
+            try:
+                renew()
+            except StorageConflictError:
+                renew()
             results.append((cn, True, "renewed"))
+        except CertChangedError as exc:
+            results.append((cn, True, str(exc)))
         except (CAError, OSError, ValueError, sqlite3.Error) as exc:
             # One bad cert must not stop the rest from being renewed.
             results.append((cn, False, str(exc)))
