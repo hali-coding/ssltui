@@ -26,6 +26,7 @@ import io
 import json
 import os
 import queue
+import sqlite3
 import ssl
 import threading
 import time
@@ -688,7 +689,9 @@ async function loadCerts() {
       const dc = c.days_left == null ? 'crit' : dcls(c.days_left);
       const enc = encodeURIComponent(c.cn || '');
       const safe = (c.cn || '').replace(/\\*/g, 'wildcard').replace(/\\//g, '_');
-      const expDisplay = c.expiry ? c.expiry.slice(0, 10) : '—';
+      // openssl notAfter, e.g. "Jun  3 12:00:00 2026 GMT" -> "Jun 3 2026"
+      const ex = (c.expiry || '').split(/\\s+/);
+      const expDisplay = ex.length >= 4 ? ex[0] + ' ' + ex[1] + ' ' + ex[3] : '—';
       return '<tr>'
         + '<td class="cn">' + ESC(c.cn || '') + '</td>'
         + '<td class="sans" title="' + ESC(sans) + '">' + ESC(sans) + '</td>'
@@ -1033,7 +1036,7 @@ function _adGen(vis) {
 
 // Names the current endpoint would submit that the CA's suffix policy rejects.
 // Mirrors the server: validates the CN and DNS SANs, exempts IP SANs (explicit
-// "IP:" prefix or a bare IPv4) and strips a "DNS:" prefix before matching.
+// "IP:" prefix or a bare address) and strips a "DNS:" prefix before matching.
 function _adNameViolations() {
   if (!_suffix) return [];
   const host = document.getElementById('ad-inputs');
@@ -1059,6 +1062,7 @@ function _adNameViolations() {
     if (/^IP:/i.test(name)) return;            // explicit IP SAN — exempt
     let n = /^DNS:/i.test(name) ? name.slice(4) : name;
     if (/^\\d{1,3}(\\.\\d{1,3}){3}$/.test(n)) return;  // bare IPv4 — exempt
+    if (n.includes(':')) return;                 // bare IPv6 — exempt
     const low = n.toLowerCase();
     if (low === _suffix || low.endsWith('.' + _suffix)) return;
     bad.push(n);
@@ -1250,8 +1254,8 @@ def server_ssl_context(root: Path) -> tuple[ssl.SSLContext | None, str | None]:
     if entry is None:
         return None, fqdn
 
-    chain = Path(entry.get("chain", ""))
-    key = Path(entry.get("key", ""))
+    chain = config.cert_file(root, fqdn, "chain.crt")
+    key = config.cert_file(root, fqdn, "cert.key")
     if not chain.exists() or not key.exists():
         return None, fqdn
 
@@ -1263,6 +1267,20 @@ def server_ssl_context(root: Path) -> tuple[ssl.SSLContext | None, str | None]:
     except (ssl.SSLError, OSError):
         return None, fqdn
     return ctx, fqdn
+
+
+def _server_cert_mtimes(root: Path) -> tuple[int, int] | None:
+    """Modification times of the server cert and key, or None if unavailable."""
+    try:
+        fqdn = store.get_server_fqdn(root)
+        if not fqdn:
+            return None
+        return (
+            config.cert_file(root, fqdn, "chain.crt").stat().st_mtime_ns,
+            config.cert_file(root, fqdn, "cert.key").stat().st_mtime_ns,
+        )
+    except (OSError, ValueError, sqlite3.Error):
+        return None
 
 
 class APIServer:
@@ -1292,6 +1310,8 @@ class APIServer:
 
         self._http = make_server(host, port, flask_app, threaded=threaded)
         self._https = None
+        self._ssl_context = ssl_context
+        self._cert_mtimes = _server_cert_mtimes(root)
         if ssl_context is not None and https_port is not None:
             self._https = make_server(
                 host, https_port, flask_app, threaded=threaded, ssl_context=ssl_context
@@ -1318,6 +1338,38 @@ class APIServer:
         threading.Thread(target=self._http.serve_forever, daemon=True).start()
         if self._https is not None:
             threading.Thread(target=self._https.serve_forever, daemon=True).start()
+            threading.Thread(
+                target=self._watch_server_cert, daemon=True, name="ssltui-tls-reload"
+            ).start()
+
+    def _watch_server_cert(self) -> None:
+        while True:
+            time.sleep(5)
+            try:
+                self.reload_server_cert()
+            except Exception:
+                pass  # keep the loaded cert and try again next time
+
+    def reload_server_cert(self) -> bool:
+        """Load the server cert again if it was renewed. True if it was reloaded.
+
+        New connections pick it up; without this a long-running server would keep
+        presenting the old cert until it expired.
+        """
+        mtimes = _server_cert_mtimes(self.root)
+        if self._ssl_context is None or mtimes is None or mtimes == self._cert_mtimes:
+            return False
+        # Try it in a throwaway context first: the files are replaced one by one,
+        # so the key and cert may briefly not match.
+        fresh, fqdn = server_ssl_context(self.root)
+        if fresh is None or fqdn is None:
+            return False
+        self._ssl_context.load_cert_chain(
+            certfile=config.cert_file(self.root, fqdn, "chain.crt"),
+            keyfile=config.cert_file(self.root, fqdn, "cert.key"),
+        )
+        self._cert_mtimes = mtimes
+        return True
 
     def stop(self) -> None:
         self._http.shutdown()
@@ -1331,8 +1383,10 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
     # key separation, not password hashing. The token is a 256-bit random secret
     # (secrets.token_hex(32)), so a fast hash is correct here; a slow password
     # hash (bcrypt/argon2) would only matter for low-entropy human passwords.
+    # compare_digest raises on non-ASCII str, so tokens are compared as bytes.
+    token_bytes = token.encode()
     app.secret_key = hmac.new(
-        token.encode(), b"ssltui-session-cookie-v1", hashlib.sha256
+        token_bytes, b"ssltui-session-cookie-v1", hashlib.sha256
     ).digest()
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -1345,7 +1399,10 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
         if request.path in ("/", "/favicon.ico"):
             return  # redirect to the dashboard / static asset; no auth required
         auth = request.headers.get("Authorization", "")
-        if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], token)):
+        if not (
+            auth.startswith("Bearer ")
+            and hmac.compare_digest(auth[7:].encode(), token_bytes)
+        ):
             _log_invalid("invalid token")
             abort(401)
 
@@ -1438,7 +1495,19 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
     @app.post("/api/v1/certs")
     def issue():
         body = request.get_json(force=True, silent=True) or {}
-        cn = (body.get("cn") or "").strip()
+        if not isinstance(body, dict):
+            abort(400, description="request body must be a JSON object")
+        cn = body.get("cn") or ""
+        if not isinstance(cn, str):
+            abort(400, description="cn must be a string")
+        cn = cn.strip()
+        sans = body.get("sans") or []
+        if not isinstance(sans, list) or not all(isinstance(s, str) for s in sans):
+            abort(400, description="sans must be a list of strings")
+        try:
+            validity_days = int(body.get("validity_days", config.LEAF_VALIDITY_DAYS))
+        except (TypeError, ValueError, OverflowError):
+            abort(400, description="validity_days must be a number")
         if not cn:
             abort(400, description="cn is required")
         try:
@@ -1457,9 +1526,9 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
             meta = issue_cert(
                 root,
                 cn=cn,
-                sans=body.get("sans") or [],
+                sans=sans,
                 key_type=body.get("key_type", "ec"),
-                validity_days=int(body.get("validity_days", config.LEAF_VALIDITY_DAYS)),
+                validity_days=validity_days,
                 method="api",
             )
         except (CAError, ValueError) as exc:
@@ -1546,7 +1615,7 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
     def dashboard_login():
         if request.method == "POST":
             submitted = request.form.get("token", "")
-            if hmac.compare_digest(submitted.strip(), token):
+            if hmac.compare_digest(submitted.strip().encode(), token_bytes):
                 session["_auth"] = True
                 return redirect("/dashboard")
             return render_template_string(_LOGIN_HTML, error="Invalid token."), 401

@@ -118,9 +118,9 @@ Request body:
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
 | `cn` | string | yes | — | Common Name, e.g. `api.local` or `*.api.local` |
-| `sans` | string[] | no | `[]` | Extra names. Bare IPv4 addresses become `IP:` entries and other bare values `DNS:`. Explicit `DNS:`/`IP:` prefixes are honoured; IPv6 addresses need one (`IP:::1`). |
+| `sans` | string[] | no | `[]` | Extra names. IPv4 and IPv6 addresses become `IP:` entries and other values `DNS:`; an explicit `DNS:`/`IP:` prefix is optional. Anything that is not a plain hostname, wildcard or address is rejected with `400`. |
 | `key_type` | string | no | `ec` | `ec` or `rsa` |
-| `validity_days` | int | no | `180` | Capped at 825 days |
+| `validity_days` | int | no | `180` | At least 1, capped at 825 days |
 
 Returns `201 Created` with the new [metadata object](#certificate-metadata-object).
 
