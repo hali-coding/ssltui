@@ -105,10 +105,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Write the CA cert to FILE instead of stdout",
     )
 
+    # s3
+    from ssltui.s3_cli import add_parser as add_s3_parser
+
+    add_s3_parser(sub)
+
     return p
 
 
-_SUBCMDS = frozenset({"renew", "status", "issue", "audit", "serve", "get", "getroot"})
+_SUBCMDS = frozenset(
+    {"renew", "status", "issue", "audit", "serve", "get", "getroot", "s3"}
+)
+# Subcommands that change the CA, so S3 mode needs the passphrase up front.
+_CHANGES = frozenset({None, "renew", "issue", "serve"})
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -135,6 +144,17 @@ def main(argv: list[str] | None = None) -> None:
     if args.dir:
         config.set_data_dir(Path(args.dir))
 
+    if args.cmd == "s3":
+        from ssltui.s3_cli import run
+
+        run(args)
+        return
+
+    if args.cmd != "getroot":
+        from ssltui.s3_cli import prepare
+
+        prepare(config.data_dir(), change=args.cmd in _CHANGES)
+
     if args.cmd == "renew":
         _cmd_renew(args)
     elif args.cmd == "status":
@@ -157,7 +177,7 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _cmd_renew(args) -> None:
-    from ssltui import config
+    from ssltui import config, storage
     from ssltui.ca import CAError, renew_cert
     from ssltui.renewal import refresh_crl, renew_all
 
@@ -190,6 +210,13 @@ def _cmd_renew(args) -> None:
             print("CRL refreshed.")
     except CAError as exc:
         print(f"WARN CRL refresh failed: {exc}", file=sys.stderr)
+
+    try:
+        storage.backend(root).flush()
+    except storage.StorageLockedError:
+        pass  # they go up with the next change
+    except CAError as exc:
+        print(f"WARN audit events not uploaded: {exc}", file=sys.stderr)
 
     if exit_code:
         sys.exit(exit_code)
@@ -272,8 +299,10 @@ def _cmd_audit() -> None:
 def _cmd_serve(args) -> None:
     import sys
 
-    from ssltui import config
+    from ssltui import config, storage
     from ssltui.api import run_server
+
+    storage.start_refresher(config.data_dir())
 
     if not sys.stdout.isatty():
         run_server(

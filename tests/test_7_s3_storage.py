@@ -1,0 +1,678 @@
+"""S3 as the main store.
+
+Runs against an in-memory server by default. To use a real service, set
+SSLTUI_TEST_S3_ENDPOINT, SSLTUI_TEST_S3_BUCKET, AWS_ACCESS_KEY_ID and
+AWS_SECRET_ACCESS_KEY. Every test uses its own random prefix and removes it.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+import fake_s3
+from ssltui import bundle, ca, config, renewal, s3store, storage, store, vault
+from ssltui.s3 import S3Client, S3ConditionError, S3Error, S3NotFoundError
+from ssltui.storage import StorageError, StorageLockedError, WrongPassphraseError
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("openssl") is None, reason="requires openssl on PATH"
+)
+
+PASSPHRASE = "correct horse battery"
+
+
+@pytest.fixture(scope="session")
+def service() -> Iterator[dict[str, str]]:
+    endpoint = os.environ.get("SSLTUI_TEST_S3_ENDPOINT")
+    if endpoint:
+        yield {
+            "endpoint": endpoint,
+            "bucket": os.environ["SSLTUI_TEST_S3_BUCKET"],
+            "access_key_id": os.environ["AWS_ACCESS_KEY_ID"],
+            "secret_access_key": os.environ["AWS_SECRET_ACCESS_KEY"],
+        }
+        return
+    with fake_s3.serve() as url:
+        yield {
+            "endpoint": url,
+            "bucket": "test",
+            "access_key_id": "test",
+            "secret_access_key": "test",
+        }
+
+
+class Remote:
+    """One CA's place in the bucket, and the machines that use it."""
+
+    def __init__(self, service: dict[str, str], tmp: Path) -> None:
+        self.prefix = f"ssltui-test/{secrets.token_hex(8)}"
+        self.service = service
+        self.tmp = tmp
+        self.client = S3Client(region="auto", **service)
+        self.passphrase_file = tmp / "passphrase"
+        config.write_private(self.passphrase_file, PASSPHRASE.encode() + b"\n")
+
+    def cli(self, root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "ssltui", "--dir", str(root), *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env={
+                **os.environ,
+                "AWS_ACCESS_KEY_ID": self.service["access_key_id"],
+                "AWS_SECRET_ACCESS_KEY": self.service["secret_access_key"],
+            },
+        )
+
+    def setup(self, root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        if not extra:
+            extra = ("--passphrase-file", str(self.passphrase_file))
+        return self.cli(
+            root,
+            *("s3", "setup", "--prefix", self.prefix),
+            *("--endpoint", self.service["endpoint"]),
+            *("--bucket", self.service["bucket"]),
+            *extra,
+        )
+
+    def machine(self, name: str, *extra: str) -> Path:
+        """A data directory joined to this CA; the first one creates it."""
+        root = self.tmp / name
+        if not self.keys():
+            ca.init_ca(root)
+        result = self.setup(root, *extra)
+        assert result.returncode == 0, result.stderr
+        return root
+
+    def keys(self) -> list[str]:
+        return self.client.list(self.prefix + "/")
+
+    def head(self) -> dict:
+        return json.loads(self.client.get(f"{self.prefix}/head.json")[0])
+
+
+@pytest.fixture
+def remote(service: dict[str, str], tmp_path: Path) -> Iterator[Remote]:
+    r = Remote(service, tmp_path)
+    try:
+        yield r
+    finally:
+        for key in r.keys():
+            r.client.delete(key)
+
+
+def _cns(root: Path) -> list[str]:
+    return [c["cn"] for c in store.list_certs(root)]
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    names = [root / n for n in ("ca.key", "ca.crt", "ca.crl", "api_token")]
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in [*names, *(root / "certs").glob("*/*")]
+    }
+
+
+def _break_puts(
+    monkeypatch: pytest.MonkeyPatch, ending: str, after: bool = False
+) -> None:
+    """Make PUTs of matching keys fail, before or after they reach the server."""
+    real = S3Client._send
+
+    def send(self, method, key, query, data, headers):  # type: ignore[no-untyped-def]
+        hit = method == "PUT" and ending in key
+        if hit and not after:
+            raise S3Error("connection reset")
+        answer = real(self, method, key, query, data, headers)
+        if hit:
+            raise S3Error("connection reset")
+        return answer
+
+    monkeypatch.setattr(S3Client, "_send", send)
+    monkeypatch.setattr("ssltui.s3.time.sleep", lambda _: None)
+
+
+def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    def send(self, *args):  # type: ignore[no-untyped-def]
+        raise S3Error("cannot reach the server")
+
+    monkeypatch.setattr(S3Client, "_send", send)
+    monkeypatch.setattr("ssltui.s3.time.sleep", lambda _: None)
+
+
+# --- Client -----------------------------------------------------------------
+
+
+def test_client_round_trip_and_conditions(remote: Remote) -> None:
+    client, key = remote.client, f"{remote.prefix}/a b+c~é.txt"
+    with pytest.raises(S3NotFoundError):
+        client.get(key)
+    client.put(key, b"one", if_absent=True)
+    with pytest.raises(S3ConditionError):
+        client.put(key, b"two", if_absent=True)
+    data, etag = client.get(key)
+    assert data == b"one"
+    client.put(key, b"two", if_match=etag)
+    with pytest.raises(S3ConditionError):
+        client.put(key, b"three", if_match=etag)
+    assert client.get(key)[0] == b"two"
+    assert client.list(remote.prefix + "/") == [key]
+    client.delete(key)
+    assert remote.keys() == []
+
+
+# --- Encryption -------------------------------------------------------------
+
+
+def test_vault_detects_changes_and_mixups() -> None:
+    key = vault.new_key()
+    blob = vault.encrypt(key, "a", b"secret" * 1000)
+    assert b"secret" not in blob
+    assert vault.decrypt(key, "a", blob) == b"secret" * 1000
+    assert vault.encrypt(key, "a", b"x") != vault.encrypt(key, "a", b"x")
+    flipped = blob[:-1] + bytes([blob[-1] ^ 1])
+    for args in (
+        (key, "a", flipped),
+        (key, "b", blob),
+        (vault.new_key(), "a", blob),
+        (key, "a", b""),
+    ):
+        with pytest.raises(vault.VaultError):
+            vault.decrypt(*args)
+
+
+def test_vault_limits_the_cost_a_record_can_ask_for() -> None:
+    record = vault.wrap_key(vault.new_key(), PASSPHRASE)
+    with pytest.raises(vault.VaultError):
+        vault.unwrap_key({**record, "n": 2**30}, PASSPHRASE)
+
+
+def test_the_secret_is_not_on_the_openssl_command_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key, seen = vault.new_key(), []
+    real = subprocess.run
+
+    def run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        seen.append((cmd, kwargs.get("env")))
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr("ssltui.openssl.subprocess.run", run)
+    vault.encrypt(key, "a", b"data")
+    assert seen[0][0][-1].startswith("fd:")
+    assert vault._subkey(key, "enc").hex() not in " ".join(seen[0][0])
+    assert seen[0][1] is None
+
+
+def test_bucket_holds_nothing_readable(remote: Remote) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "hidden-name.local")
+    token = config.api_token_path(root).read_bytes()
+    for key in remote.keys():
+        data = remote.client.get(key)[0]
+        assert "hidden-name" not in key
+        for text in (b"hidden-name", b"PRIVATE KEY", token, PASSPHRASE.encode()):
+            assert text not in data
+        assert not data.startswith(b"\x1f\x8b")  # gzip
+
+
+# --- Sharing one CA ----------------------------------------------------------
+
+
+def test_second_machine_gets_everything(remote: Remote) -> None:
+    a = remote.machine("a")
+    ca.issue_cert(a, "one.local")
+    b = remote.machine("b")
+
+    assert _files(a) == _files(b)
+    entry = store.get_cert(b, "one.local")
+    assert entry is not None
+    assert entry["key"] == str(b / "certs" / "one.local" / "cert.key")
+    for path in (b / "ca.key", Path(entry["key"]), config.s3_credentials_path(b)):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE((b / "certs" / "one.local").stat().st_mode) == 0o700
+
+    # Changes travel both ways, and serials never repeat.
+    ca.issue_cert(b, "two.local")
+    ca.revoke_cert(a, "one.local")
+    storage.backend(b).refresh()
+    assert _cns(a) == _cns(b) == ["two.local"]
+    assert not (b / "certs" / "one.local").exists()
+    third = ca.issue_cert(b, "three.local")
+    second = store.get_cert(b, "two.local")
+    assert second is not None and third["serial"] != second["serial"]
+    assert [e["type"] for e in store.list_events(b)] == [
+        *("issue", "issue", "revoke", "issue")
+    ]
+
+
+def test_unchanged_files_are_not_rewritten(remote: Remote) -> None:
+    a = remote.machine("a")
+    ca.issue_cert(a, "one.local")
+    b = remote.machine("b")
+    before = config.cert_file(b, "one.local", "cert.key").stat().st_mtime_ns
+    ca.issue_cert(a, "two.local")
+    storage.backend(b).refresh()
+    assert config.cert_file(b, "one.local", "cert.key").stat().st_mtime_ns == before
+
+
+def test_simultaneous_change_loses_cleanly(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    before = _files(b)
+    real, raced = s3store.S3Backend._put_head, []
+
+    def put_head(self, *args):  # type: ignore[no-untyped-def]
+        if self.root == b and not raced:
+            raced.append(True)
+            ca.issue_cert(a, "winner.local")
+        return real(self, *args)
+
+    monkeypatch.setattr(s3store.S3Backend, "_put_head", put_head)
+    with pytest.raises(StorageError, match="same moment"):
+        ca.issue_cert(b, "loser.local")
+    assert _files(b) == before
+    assert _cns(b) == []
+    ca.issue_cert(b, "loser.local")
+    assert _cns(b) == ["loser.local", "winner.local"]
+
+
+# --- Failures ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ending", ["/snapshots/", "/head.json"])
+@pytest.mark.parametrize("change", ["issue", "renew", "revoke"])
+def test_failed_upload_undoes_the_change(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch, ending: str, change: str
+) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "a.local")
+    files, certs = _files(root), store.list_certs(root)
+    events, head = store.list_events(root), remote.head()
+
+    with monkeypatch.context() as m:
+        _break_puts(m, ending)
+        with pytest.raises(StorageError):
+            {
+                "issue": lambda: ca.issue_cert(root, "b.local"),
+                "renew": lambda: ca.renew_cert(root, "a.local"),
+                "revoke": lambda: ca.revoke_cert(root, "a.local"),
+            }[change]()
+    assert (_files(root), store.list_certs(root)) == (files, certs)
+    assert store.list_events(root) == events
+    assert store.list_revoked(root) == []
+    assert remote.head() == head
+
+    ca.issue_cert(root, "c.local")
+    assert _cns(root) == ["a.local", "c.local"]
+
+
+def test_lost_answer_still_counts_as_stored(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    with monkeypatch.context() as m:
+        _break_puts(m, "/", after=True)
+        ca.issue_cert(a, "a.local")
+    storage.backend(b).refresh()
+    assert _cns(a) == _cns(b) == ["a.local"]
+
+
+def test_interrupted_change_is_dropped(remote: Remote) -> None:
+    root = remote.machine("a")
+    backend = storage.backend(root)
+    assert isinstance(backend, s3store.S3Backend)
+    # What a killed process leaves behind: a local change, never uploaded.
+    state = json.loads(config.s3_state_path(root).read_text())
+    settings = config.storage_settings_path(root)
+    aside = settings.rename(root / "aside")
+    ca.issue_cert(root, "ghost.local")
+    aside.rename(settings)
+    config.write_json_private(config.s3_state_path(root), {**state, "clean": False})
+
+    storage.backend(root).refresh()
+    assert _cns(root) == []
+    assert not (root / "certs" / "ghost.local").exists()
+    assert store.list_events(root) == []
+
+
+def test_offline_reads_work_and_changes_are_refused(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "a.local")
+    files = _files(root)
+    _offline(monkeypatch)
+    for change in (
+        lambda: ca.issue_cert(root, "b.local"),
+        lambda: ca.renew_cert(root, "a.local"),
+        lambda: ca.revoke_cert(root, "a.local"),
+        lambda: ca.generate_crl(root),
+    ):
+        with pytest.raises(StorageError, match="not available"):
+            change()
+    assert _files(root) == files
+    results = renewal.renew_all(root, threshold_days=9999)
+    assert [ok for _, ok, _ in results] == [False]
+
+
+def test_cli_reads_offline_with_a_warning(remote: Remote) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "a.local")
+    path = config.storage_settings_path(root)
+    settings = json.loads(path.read_text())
+    config.write_json_private(path, {**settings, "endpoint": "http://127.0.0.1:9"})
+    result = remote.cli(root, "status")
+    assert result.returncode == 0
+    assert "a.local" in result.stdout
+    assert "using the local copy" in result.stderr
+    result = remote.cli(root, "issue", "--cn", "b.local")
+    assert result.returncode == 1
+    assert "not available" in result.stderr
+
+
+# --- A hostile or damaged bucket ----------------------------------------------
+
+
+def test_unencrypted_ca_is_not_accepted_in_its_place(remote: Remote) -> None:
+    root = remote.machine("a")
+    head = remote.head()
+    del head["encryption"], head["mac"]
+    remote.client.put(f"{remote.prefix}/head.json", json.dumps(head).encode())
+    with pytest.raises(StorageError, match="not encrypted"):
+        ca.issue_cert(root, "a.local")
+
+
+def test_changed_head_and_snapshot_are_refused(remote: Remote) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(a, "a.local")
+    key, head = f"{remote.prefix}/head.json", remote.head()
+
+    remote.client.put(key, json.dumps({**head, "generation": 99}).encode())
+    with pytest.raises(StorageError, match="changed by someone else"):
+        storage.backend(b).refresh()
+
+    remote.client.put(key, json.dumps(head).encode())
+    remote.client.put(f"{remote.prefix}/{head['snapshot']}", b"junk")
+    with pytest.raises(StorageError, match="damaged"):
+        storage.backend(b).refresh()
+    assert _cns(b) == []
+
+
+def test_old_state_put_back_is_refused(remote: Remote) -> None:
+    root = remote.machine("a")
+    old = remote.client.get(f"{remote.prefix}/head.json")[0]
+    ca.issue_cert(root, "a.local")
+    remote.client.put(f"{remote.prefix}/head.json", old)
+    with pytest.raises(StorageError, match="older than the copy"):
+        ca.issue_cert(root, "b.local")
+    assert _cns(root) == ["a.local"]
+
+
+def test_snapshot_with_unexpected_paths_is_refused(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
+    for name in ("../evil", "/etc/evil", "certs/../ca.key", "certs/a/b/cert.key"):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            tar.addfile(tarfile.TarInfo(name))
+        with pytest.raises(StorageError, match="Unexpected file"):
+            bundle.unpack(tmp_path, buf.getvalue(), 0)
+
+
+# --- Passphrase ----------------------------------------------------------------
+
+
+def _forget_passphrase(root: Path) -> None:
+    s3store._data_keys.pop(root.resolve(), None)
+    storage.set_passphrase(root, None)
+    path = config.storage_settings_path(root)
+    settings = json.loads(path.read_text())
+    settings.pop("passphrase_file", None)
+    config.write_json_private(path, settings)
+
+
+def test_without_the_passphrase_only_reading_works(remote: Remote) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "a.local")
+    _forget_passphrase(root)
+    with pytest.raises(StorageLockedError):
+        ca.issue_cert(root, "b.local")
+    assert remote.cli(root, "status").returncode == 0
+    # Cron: nothing due is fine, a due cert is a visible failure.
+    assert remote.cli(root, "renew").returncode == 0
+    result = remote.cli(root, "renew", "--threshold", "9999")
+    assert result.returncode == 1
+    assert "passphrase" in result.stdout + result.stderr
+
+    storage.set_passphrase(root, "not the passphrase")
+    with pytest.raises(WrongPassphraseError):
+        ca.issue_cert(root, "b.local")
+    storage.set_passphrase(root, PASSPHRASE)
+    ca.issue_cert(root, "b.local")
+
+
+def test_unattended_renewal_is_opt_in(remote: Remote) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "a.local")
+    _forget_passphrase(root)
+
+    file = str(remote.passphrase_file)
+    remote.passphrase_file.chmod(0o640)
+    result = remote.cli(root, "s3", "unattended", "--passphrase-file", file)
+    assert result.returncode == 1 and "only by you" in result.stderr
+    remote.passphrase_file.chmod(0o600)
+    result = remote.cli(root, "s3", "unattended", "--passphrase-file", file)
+    assert result.returncode == 0, result.stderr
+    result = remote.cli(root, "renew", "--threshold", "9999")
+    assert "OK a.local" in result.stdout, result.stderr
+
+    assert remote.cli(root, "s3", "unattended", "--off").returncode == 0
+    assert remote.cli(root, "renew", "--threshold", "9999").returncode == 1
+
+
+def test_change_passphrase(remote: Remote, tmp_path: Path) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    snapshots = remote.head()["history"]
+    new = tmp_path / "new"
+    config.write_private(new, b"another good passphrase")
+    result = remote.cli(a, "s3", "passphrase", "--new-passphrase-file", str(new))
+    assert result.returncode == 0, result.stderr
+    assert remote.head()["history"] == snapshots
+    assert remote.cli(a, "issue", "--cn", "a.local").returncode == 0
+    result = remote.cli(b, "issue", "--cn", "b.local")
+    assert result.returncode == 1 and "Wrong passphrase" in result.stderr
+
+
+# --- Setup, disable, unencrypted ------------------------------------------------
+
+
+def test_encryption_is_on_unless_turned_off(remote: Remote, tmp_path: Path) -> None:
+    root = tmp_path / "a"
+    ca.init_ca(root)
+    result = remote.setup(root, "--region", "auto")
+    assert result.returncode == 1 and "passphrase is required" in result.stderr
+    assert not storage.is_remote(root)
+    assert remote.keys() == []
+
+    result = remote.setup(root, "--no-encryption")
+    assert result.returncode == 0
+    assert "WARNING: encryption is off" in result.stderr
+    ca.issue_cert(root, "a.local")
+
+    result = remote.setup(tmp_path / "b")
+    assert result.returncode == 1 and "not encrypted" in result.stderr
+    b = remote.machine("b", "--no-encryption")
+    assert _files(root) == _files(b)
+
+
+def test_setup_never_merges_two_cas(remote: Remote, tmp_path: Path) -> None:
+    remote.machine("a")
+    other = tmp_path / "other"
+    ca.init_ca(other)
+    files = _files(other)
+    result = remote.setup(other)
+    assert result.returncode == 1 and "hold a CA" in result.stderr
+    assert _files(other) == files
+    assert not storage.is_remote(other)
+
+
+def test_setup_refuses_a_service_without_conditional_writes(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = remote.machine("a")
+    backend = storage.backend(root)
+    assert isinstance(backend, s3store.S3Backend)
+    backend.check_conditional_writes()
+    real = S3Client.put
+    monkeypatch.setattr(S3Client, "put", lambda self, k, d, **_: real(self, k, d))
+    with pytest.raises(StorageError, match="ignores conditional writes"):
+        backend.check_conditional_writes()
+    assert not [k for k in remote.keys() if "probe" in k]
+
+
+def test_disable_returns_to_local(remote: Remote) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(a, "a.local")
+    result = remote.cli(b, "s3", "disable")
+    assert result.returncode == 0, result.stderr
+    assert not list(b.glob("s3_*")) and not storage.is_remote(b)
+    head = remote.head()
+    ca.issue_cert(b, "b.local")
+    assert _cns(b) == ["a.local", "b.local"]
+    assert remote.head() == head
+
+
+def test_new_ca_is_refused_while_in_s3(remote: Remote) -> None:
+    root = remote.machine("a")
+    (root / "ca.key").unlink()
+    (root / "ca.crt").unlink()
+    with pytest.raises(ca.CAError, match="s3 disable"):
+        ca.init_ca(root)
+
+
+# --- Audit events, snapshots -------------------------------------------------
+
+
+def test_events_recorded_between_changes_are_kept(remote: Remote) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(a, "a.local")
+    store.add_event(b, "key_download", cn="x", method="tui")
+    storage.backend(b).refresh()
+    assert [e["type"] for e in store.list_events(b)] == ["issue", "key_download"]
+    storage.backend(b).flush()
+    storage.backend(a).refresh()
+    assert [e["type"] for e in store.list_events(a)] == ["issue", "key_download"]
+    storage.backend(a).flush()  # nothing pending: no new snapshot
+    assert remote.head()["generation"] == 3
+
+
+def test_restore_brings_certs_back_but_not_revoked_ones(remote: Remote) -> None:
+    root = remote.machine("a")
+    ca.issue_cert(root, "keep.local")
+    ca.issue_cert(root, "revoked.local")
+    ca.revoke_cert(root, "revoked.local")
+    old = store.get_cert(root, "keep.local")
+    new = ca.renew_cert(root, "keep.local")
+
+    result = remote.cli(root, "s3", "restore", "3")
+    assert result.returncode == 0, result.stderr
+    assert store.get_cert(root, "keep.local") == old
+    assert _cns(root) == ["keep.local"]
+    assert not (root / "certs" / "revoked.local").exists()
+    assert len(store.list_revoked(root)) == 1
+    assert store.list_events(root)[-1]["type"] == "restore"
+    after = ca.issue_cert(root, "after.local")
+    assert int(after["serial"], 16) > int(new["serial"], 16)
+    assert remote.cli(root, "s3", "restore", "999").returncode == 1
+
+
+def test_old_snapshots_are_pruned(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(s3store, "KEEP_LATEST", 2)
+    root = remote.machine("a")
+    for _ in range(4):
+        ca.generate_crl(root)
+    kept = [e["generation"] for e in remote.head()["history"]]
+    assert kept == [4, 5]
+    assert len(remote.keys()) == 3
+
+
+def test_one_snapshot_per_day_outlives_a_burst() -> None:
+    days = [f"2026-01-{d:02d}T03:00:00+00:00" for d in range(1, 31)]
+    burst = ["2026-01-31T03:00:00+00:00"] * 20
+    history = [{"created": c, "generation": i} for i, c in enumerate(days + burst)]
+    kept = [e["generation"] for e in s3store._to_keep(history)]
+    assert kept == [*range(17, 30), *range(40, 50)]
+
+
+def test_damaged_database_is_not_uploaded(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = remote.machine("a")
+    head = remote.head()
+
+    def export(*args: object) -> int:
+        raise sqlite3.DatabaseError("ca.db is damaged")
+
+    with monkeypatch.context() as m:
+        real: Callable = store.export_db
+        calls: list[int] = []
+
+        def second_fails(*args):  # type: ignore[no-untyped-def]
+            calls.append(1)
+            return real(*args) if len(calls) == 1 else export()
+
+        m.setattr(store, "export_db", second_fails)
+        with pytest.raises(StorageError, match="damaged"):
+            ca.issue_cert(root, "a.local")
+    assert remote.head() == head
+
+
+# --- API ------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("flask") is None, reason="requires the api extra"
+)
+def test_api_answers_503_when_s3_is_away(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssltui.api import create_app
+
+    root = remote.machine("a")
+    ca.issue_cert(root, "a.local")
+    client = create_app(root, "token").test_client()
+    auth = {"Authorization": "Bearer token"}
+    _offline(monkeypatch)
+    for path, body in (
+        ("/api/v1/certs", {"cn": "b.local"}),
+        ("/api/v1/certs/a.local/renew", None),
+    ):
+        response = client.post(path, json=body, headers=auth)
+        assert response.status_code == 503, response.json
+    assert client.get("/api/v1/certs", headers=auth).status_code == 200
+
+
+def test_local_storage_is_the_default(tmp_path: Path) -> None:
+    root = tmp_path / "ca"
+    ca.init_ca(root)
+    ca.issue_cert(root, "a.local")
+    assert isinstance(storage.backend(root), storage.LocalBackend)
+    assert not list(root.glob("s3_*")) and not storage.is_remote(root)

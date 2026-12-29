@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import secrets
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -75,6 +77,18 @@ def api_token_path(root: Path) -> Path:
     return root / "api_token"
 
 
+def storage_settings_path(root: Path) -> Path:
+    return root / "storage.json"
+
+
+def s3_credentials_path(root: Path) -> Path:
+    return root / "s3_credentials.json"
+
+
+def s3_state_path(root: Path) -> Path:
+    return root / "s3_state.json"
+
+
 def renewal_log_path(root: Path) -> Path:
     return root / "renewal.log"
 
@@ -135,6 +149,16 @@ def write_private(path: Path, data: bytes) -> None:
     with os.fdopen(fd, "wb") as f:
         os.fchmod(f.fileno(), 0o600)
         f.write(data)
+
+
+def write_json_private(path: Path, data: dict) -> None:
+    """Replace *path* with *data* as JSON (mode 0600), in one step."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
+    try:
+        write_private(tmp, json.dumps(data, indent=2).encode() + b"\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # A name-suffix policy is a plain dotted DNS label sequence (no wildcard, no

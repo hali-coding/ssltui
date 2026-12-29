@@ -6,6 +6,7 @@ import csv
 import io
 import logging
 import queue as _queue
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -29,7 +30,7 @@ from textual.widgets import (
     Static,
 )
 
-from ssltui import config, store
+from ssltui import config, storage, store
 from ssltui.ca import (
     CAError,
     ca_expiry,
@@ -1199,10 +1200,18 @@ class MainScreen(Screen):
         self.query_one("#cert-table", DataTable).focus()
 
     def action_refresh(self) -> None:
+        problem = ""
+        try:
+            storage.backend(_root()).refresh()
+        except (CAError, OSError, sqlite3.Error) as exc:
+            problem = str(exc)
         self._build_table()
         self._update_ca_status()
         self.query_one("#cert-table", DataTable).focus()
-        self.notify("Refreshed.")
+        if problem:
+            self.notify(problem, title="Using the local copy", severity="warning")
+        else:
+            self.notify("Refreshed.")
 
     def action_quit(self) -> None:
         self.app.exit()
