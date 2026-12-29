@@ -7,13 +7,20 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
+
+# A new push makes the running checks of the previous one pointless.
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
@@ -27,12 +34,19 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]   # oldest supported, and the main one
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
       - name: Sync dependencies
         run: uv sync --all-extras
       - name: Run tests
@@ -50,6 +64,50 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pytest-results
+          name: pytest-results-${{ matrix.python }}
           path: test-results/
           retention-days: 30
+
+  # The test job runs the S3 tests against a small fake server. This one runs them
+  # against MinIO, which checks request signatures and conditional writes for real.
+  test-s3:
+    name: test (S3 on MinIO)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      minio:
+        # MinIO no longer publishes images. Chainguard's fork still gets security
+        # fixes; its free images only have the "latest" tag.
+        image: cgr.dev/chainguard/minio:latest
+        command: server /data
+        env:
+          # For this throwaway container only.
+          MINIO_ROOT_USER: ssltui-ci
+          MINIO_ROOT_PASSWORD: ssltui-ci-password
+        ports:
+          - 9000:9000
+    env:
+      SSLTUI_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      SSLTUI_TEST_S3_BUCKET: ssltui-test
+      AWS_ACCESS_KEY_ID: ssltui-ci
+      AWS_SECRET_ACCESS_KEY: ssltui-ci-password
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - name: Sync dependencies
+        run: uv sync --all-extras
+      - name: Create the bucket
+        # Also waits for MinIO to start.
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --retry 30 --retry-delay 1 --retry-all-errors \
+            --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+            --request PUT "$SSLTUI_TEST_S3_ENDPOINT/$SSLTUI_TEST_S3_BUCKET"
+      - name: Run the S3 tests
+        run: uv run --all-extras pytest -v tests/test_7_s3_storage.py

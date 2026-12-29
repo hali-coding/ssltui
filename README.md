@@ -502,7 +502,7 @@ Run the tests (the TUI tests are skipped if `tmux` is not installed):
 uv run pytest
 ```
 
-The S3 tests use a small in-memory server. To run them against a real service,
+The S3 tests use a small in-memory server, and CI also runs them against MinIO. To run them against a real service,
 set `SSLTUI_TEST_S3_ENDPOINT`, `SSLTUI_TEST_S3_BUCKET`, `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY`. They only touch `ssltui-test/` in that bucket.
 

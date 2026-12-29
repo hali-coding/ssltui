@@ -85,6 +85,7 @@ jobs:
           # The tag, not main: main may already have moved on, and the
           # artifacts have to match the version stamped in the release.
           ref: ${{ needs.release-please.outputs.tag }}
+          persist-credentials: false   # the steps that need a token get their own
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
