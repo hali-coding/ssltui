@@ -208,6 +208,10 @@ def _cmd_renew(args) -> None:
     try:
         if refresh_crl(root):
             print("CRL refreshed.")
+    except storage.StorageError as exc:
+        # Unlike the warning below, this will not fix itself.
+        print(f"ERROR CRL refresh failed: {exc}", file=sys.stderr)
+        exit_code = 1
     except CAError as exc:
         print(f"WARN CRL refresh failed: {exc}", file=sys.stderr)
 

@@ -136,7 +136,12 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     restore = cmds.add_parser("restore", help="Bring back the certs of a snapshot")
     restore.add_argument("snapshot", type=int, help="Number from 's3 snapshots'")
 
-    cmds.add_parser("disable", help="Go back to local storage")
+    disable = cmds.add_parser("disable", help="Go back to local storage")
+    disable.add_argument(
+        "--keep-local-copy",
+        action="store_true",
+        help="Use the local copy as it is, if S3 or the passphrase is lost",
+    )
 
 
 def run(args: argparse.Namespace) -> None:
@@ -150,7 +155,8 @@ def run(args: argparse.Namespace) -> None:
             raise StorageError(f"The CA at {root} uses local storage.")
         if args.s3_cmd == "status":
             sys.exit(_status(root, settings))
-        if args.s3_cmd != "unattended":
+        keep_local = args.s3_cmd == "disable" and args.keep_local_copy
+        if args.s3_cmd != "unattended" and not keep_local:
             unlock(root, settings)
         {
             "sync": _sync,
@@ -418,7 +424,25 @@ def _restore(root: Path, settings: dict, args: argparse.Namespace) -> None:
 
 
 def _disable(root: Path, settings: dict, args: argparse.Namespace) -> None:
-    _s3(root).refresh()
+    if args.keep_local_copy:
+        print(
+            "WARNING: changes in S3 that this machine has not fetched are left out.",
+            file=sys.stderr,
+        )
+        if not _s3(root).state().clean:
+            print(
+                "WARNING: the last change here was cut off, so the local copy may "
+                "be incomplete. Check 'ssltui status'.",
+                file=sys.stderr,
+            )
+    else:
+        try:
+            _s3(root).refresh()
+        except StorageError as exc:
+            raise StorageError(
+                f"{exc}\nIf S3 or the passphrase is lost for good, add "
+                "--keep-local-copy to continue with the copy on this machine."
+            ) from exc
     with storage.locked(root):
         # First: this is what switches the data directory back.
         config.storage_settings_path(root).unlink()

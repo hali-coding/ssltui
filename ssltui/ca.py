@@ -25,6 +25,10 @@ from ssltui.openssl import CAError, run_openssl
 # ---------------------------------------------------------------------------
 
 
+class CertChangedError(CAError):
+    """Raised when a cert is no longer the one the caller wanted to renew."""
+
+
 class CertExistsError(CAError):
     """Raised when a cert already exists and replacing it was not asked for."""
 
@@ -376,8 +380,13 @@ def _installed(staging: Path, cert_dir: Path) -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-def renew_cert(root: Path, cn: str, method: str = "tui") -> dict:
+def renew_cert(
+    root: Path, cn: str, method: str = "tui", serial: str | None = None
+) -> dict:
     """Re-issue a cert for *cn*, preserving its key type and SANs.
+
+    With *serial*, only if that is still the current cert: otherwise raises
+    CertChangedError, because someone else renewed or revoked it meanwhile.
 
     If this fails, the existing cert, key and index entry stay as they were, so
     the next run tries again.
@@ -388,7 +397,11 @@ def renew_cert(root: Path, cn: str, method: str = "tui") -> dict:
     with _ca_lock(root):
         entry = get_cert(root, cn)
         if entry is None:
+            if serial is not None:
+                raise CertChangedError("no longer exists")
             raise CAError(f"No cert found for CN={cn!r}.")
+        if serial is not None and entry["serial"] != serial:
+            raise CertChangedError("already renewed")
         return _issue(
             root,
             cn=entry["cn"],

@@ -32,7 +32,7 @@ from pathlib import Path
 
 from ssltui import bundle, config, storage, store, vault
 from ssltui.s3 import S3Client, S3ConditionError, S3Error, S3NotFoundError
-from ssltui.storage import StorageError, WrongPassphraseError
+from ssltui.storage import StorageConflictError, StorageError, WrongPassphraseError
 
 _HEAD = "head.json"
 _SNAPSHOT_RE = re.compile(r"^snapshots/(\d{8,})-[0-9a-f]{16}$")
@@ -340,7 +340,8 @@ class S3Backend:
             error = exc
         # The write may have gone through even so: an answer can get lost.
         try:
-            if self.client.get(self._key(_HEAD))[0] == body:
+            stored = self.client.get(self._key(_HEAD))[0]
+            if stored == body or self._builds_on(stored, head, key):
                 return
         except S3NotFoundError:
             pass
@@ -350,11 +351,22 @@ class S3Backend:
                 "undone here; if it did reach S3, the next command fetches it."
             ) from exc
         if isinstance(error, S3ConditionError):
-            raise StorageError(
+            raise StorageConflictError(
                 "Another machine changed the CA at the same moment. Nothing was "
                 "changed; try again."
             ) from error
         raise _unavailable(error) from error
+
+    def _builds_on(self, stored: bytes, head: dict, key: bytes | None) -> bool:
+        """True if *head* was stored and another machine has since added to it."""
+        try:
+            newer = json.loads(stored)
+            self._verify_head(newer, key)
+            return newer["generation"] > head["generation"] and any(
+                e["snapshot"] == head["snapshot"] for e in newer["history"]
+            )
+        except (ValueError, KeyError, TypeError, StorageError):
+            return False
 
     def _prune(self, head: dict) -> None:
         """Delete snapshots no longer listed. Failing to only wastes space."""

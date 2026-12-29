@@ -44,6 +44,10 @@ class WrongPassphraseError(StorageError):
     """The passphrase does not open the CA in the main store."""
 
 
+class StorageConflictError(StorageError):
+    """Another machine changed the CA at the same moment; trying again helps."""
+
+
 class Backend(Protocol):
     def transaction(self) -> AbstractContextManager[None]:
         """Wrap a change to the CA. Needs :func:`locked`.

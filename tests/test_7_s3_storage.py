@@ -291,6 +291,44 @@ def test_simultaneous_change_loses_cleanly(
     assert _cns(b) == ["loser.local", "winner.local"]
 
 
+def test_two_cron_jobs_renew_a_cert_once(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(a, "renewed.local")
+    ca.issue_cert(a, "revoked.local")
+    storage.backend(b).refresh()
+    due = store.list_certs(b)
+    ca.renew_cert(a, "renewed.local")
+    ca.revoke_cert(a, "revoked.local")
+    head = remote.head()
+    monkeypatch.setattr(renewal, "certs_expiring_within", lambda *_: due)
+    assert renewal.renew_all(b) == [
+        ("renewed.local", True, "already renewed"),
+        ("revoked.local", True, "no longer exists"),
+    ]
+    assert remote.head() == head
+
+
+def test_renewal_retries_after_a_conflict(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(b, "due.local")
+    real, raced = s3store.S3Backend._put_head, []
+
+    def put_head(self, *args):  # type: ignore[no-untyped-def]
+        if self.root == b and not raced:
+            raced.append(True)
+            ca.issue_cert(a, "other.local")
+        return real(self, *args)
+
+    monkeypatch.setattr(s3store.S3Backend, "_put_head", put_head)
+    results = renewal.renew_all(b, threshold_days=9999)
+    assert ("due.local", True, "renewed") in results
+    assert raced and _cns(b) == ["due.local", "other.local"]
+
+
 # --- Failures ----------------------------------------------------------------
 
 
@@ -330,6 +368,25 @@ def test_lost_answer_still_counts_as_stored(
         ca.issue_cert(a, "a.local")
     storage.backend(b).refresh()
     assert _cns(a) == _cns(b) == ["a.local"]
+
+
+def test_lost_answer_followed_by_another_change(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    real, raced = S3Client.put, []
+
+    def put(self, key, data, **conditions):  # type: ignore[no-untyped-def]
+        real(self, key, data, **conditions)
+        if key.endswith("head.json") and not raced:
+            raced.append(True)
+            ca.issue_cert(b, "b.local")
+            raise S3ConditionError("a retry met our own write", 412)
+
+    monkeypatch.setattr(S3Client, "put", put)
+    ca.issue_cert(a, "a.local")
+    storage.backend(a).refresh()
+    assert _cns(a) == _cns(b) == ["a.local", "b.local"]
 
 
 def test_interrupted_change_is_dropped(remote: Remote) -> None:
@@ -556,6 +613,30 @@ def test_disable_returns_to_local(remote: Remote) -> None:
     ca.issue_cert(b, "b.local")
     assert _cns(b) == ["a.local", "b.local"]
     assert remote.head() == head
+
+
+@pytest.mark.parametrize("lost", ["bucket", "passphrase"])
+def test_disable_when_s3_or_the_passphrase_is_lost(remote: Remote, lost: str) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(a, "newer.local")
+    if lost == "bucket":
+        path = config.storage_settings_path(b)
+        settings = json.loads(path.read_text())
+        config.write_json_private(path, {**settings, "endpoint": "http://127.0.0.1:9"})
+    else:
+        _forget_passphrase(b)
+    result = remote.cli(b, "s3", "disable")
+    assert result.returncode == 1 and "--keep-local-copy" in result.stderr
+    assert storage.is_remote(b)
+    result = remote.cli(b, "s3", "disable", "--keep-local-copy")
+    assert result.returncode == 0 and "WARNING" in result.stderr
+    ca.issue_cert(b, "local.local")
+    assert _cns(b) == ["local.local"]
+
+
+def test_credentials_stay_out_of_tracebacks() -> None:
+    client = S3Client("https://x", "b", "auto", "id", "very-secret")
+    assert "very-secret" not in repr(client)
 
 
 def test_new_ca_is_refused_while_in_s3(remote: Remote) -> None:
