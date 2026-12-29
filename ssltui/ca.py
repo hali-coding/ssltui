@@ -30,6 +30,10 @@ class CAError(Exception):
     """Raised when an openssl command fails or the CA is in an invalid state."""
 
 
+class CertExistsError(CAError):
+    """Raised when a cert already exists and replacing it was not asked for."""
+
+
 # ---------------------------------------------------------------------------
 # Low-level openssl wrapper
 # ---------------------------------------------------------------------------
@@ -205,16 +209,26 @@ def issue_cert(
     key_type: str = "ec",
     validity_days: int = config.LEAF_VALIDITY_DAYS,
     method: str = "tui",
+    replace: bool = True,
 ) -> dict:
     """Issue a signed leaf certificate.
 
     Returns the metadata dict that was written to the store. ``method`` records
-    which interface triggered the issue (api/tui/cli/cron).
+    which interface triggered the issue (api/tui/cli/cron). With
+    ``replace=False`` an existing cert for *cn* raises CertExistsError; the check
+    is made under the CA lock, so two requests at once cannot both pass it.
     """
+    from ssltui.store import get_cert
+
     _require_ca(root)
     if validity_days < 1:
         raise CAError("Validity must be at least 1 day.")
     with _ca_lock(root):
+        if not replace and get_cert(root, cn.strip()) is not None:
+            raise CertExistsError(
+                f"a certificate for {cn.strip()!r} already exists; "
+                "revoke it before issuing a new one"
+            )
         return _issue(root, cn, sans, key_type, validity_days, method, "issue")
 
 

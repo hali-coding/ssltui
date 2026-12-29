@@ -450,6 +450,7 @@ class IssueCertScreen(ModalScreen):
                 sans=sans_list,
                 key_type=key_type,
                 validity_days=validity,
+                replace=False,
             )
             self.dismiss(meta)
         except CAError as exc:

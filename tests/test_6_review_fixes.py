@@ -440,3 +440,26 @@ def test_running_server_picks_up_a_renewed_cert(tmp_path: Path) -> None:
         assert ssl.get_server_certificate(("127.0.0.1", port)) != first
     finally:
         server.stop()
+
+
+@flask_required
+def test_concurrent_api_issues_create_one_cert(root: Path) -> None:
+    from ssltui.api import create_app
+
+    app = create_app(root, "tok")
+    codes: list[int] = []
+
+    def post() -> None:
+        response = app.test_client().post(
+            "/api/v1/certs",
+            json={"cn": "a.local"},
+            headers={"Authorization": "Bearer tok"},
+        )
+        codes.append(response.status_code)
+
+    threads = [threading.Thread(target=post) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(codes) == [201, 409, 409, 409]

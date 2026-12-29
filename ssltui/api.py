@@ -57,6 +57,7 @@ except ImportError as err:
 from ssltui import config, store
 from ssltui.ca import (
     CAError,
+    CertExistsError,
     ca_expiry,
     ca_subject,
     issue_cert,
@@ -1514,14 +1515,6 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
             cn = config.validate_cn(cn)
         except ValueError as exc:
             abort(400, description=str(exc))
-        if store.get_cert(root, cn) is not None:
-            abort(
-                409,
-                description=(
-                    f"a certificate for {cn!r} already exists; "
-                    "revoke it before issuing a new one"
-                ),
-            )
         try:
             meta = issue_cert(
                 root,
@@ -1530,7 +1523,10 @@ def create_app(root: Path, token: str, event_log: EventLog | None = None) -> Fla
                 key_type=body.get("key_type", "ec"),
                 validity_days=validity_days,
                 method="api",
+                replace=False,
             )
+        except CertExistsError as exc:
+            abort(409, description=str(exc))
         except (CAError, ValueError) as exc:
             abort(400, description=str(exc))
         return jsonify(meta), 201  # type: ignore[return-value]
