@@ -145,7 +145,8 @@ mode so reading never waits.
 ### Keeping the CA in S3
 
 The CA is local by default. Optionally, an S3-compatible bucket (Cloudflare R2,
-MinIO, AWS S3) can be the main store, so several machines can share one CA:
+MinIO, AWS S3) can be the main store, so several machines can share one CA. Choose
+S3 when you create the CA in the TUI, or move an existing CA there:
 
 ```bash
 ssltui s3 setup --endpoint https://<account>.r2.cloudflarestorage.com --bucket my-bucket

@@ -21,11 +21,15 @@ from ssltui import __version__
 
 
 class S3Error(Exception):
-    """A request failed. ``status`` is None if no usable answer came back."""
+    """A request failed. ``status`` is None if no usable answer came back.
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    ``code`` is the service's name for the error, empty if it gave none.
+    """
+
+    def __init__(self, message: str, status: int | None = None, code: str = "") -> None:
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 class S3NotFoundError(S3Error):
@@ -205,8 +209,8 @@ def _error_from(exc: urllib.error.HTTPError) -> S3Error:
         pass
     text = f"{code or 'HTTP error'} ({exc.code})" + (f": {message}" if message else "")
     if exc.code == 404 and code != "NoSuchBucket":
-        return S3NotFoundError(text, exc.code)
+        return S3NotFoundError(text, exc.code, code)
     # 409 is what S3 answers when two conditional writes collide.
     if exc.code in (409, 412):
-        return S3ConditionError(text, exc.code)
-    return S3Error(text, exc.code)
+        return S3ConditionError(text, exc.code, code)
+    return S3Error(text, exc.code, code)

@@ -84,6 +84,10 @@ def _to_keep(history: list[dict]) -> list[dict]:
 _data_keys: dict[Path, bytes] = {}
 
 
+def forget_key(root: Path) -> None:
+    _data_keys.pop(root.resolve(), None)
+
+
 class S3Backend:
     def __init__(
         self, root: Path, settings: dict, credentials: dict | None = None

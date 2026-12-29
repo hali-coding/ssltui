@@ -7,6 +7,7 @@ AWS_SECRET_ACCESS_KEY. Every test uses its own random prefix and removes it.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -16,13 +17,27 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 
 import pytest
+from textual.pilot import Pilot
+from textual.widgets import Checkbox, Input, Static
 
 import fake_s3
-from ssltui import bundle, ca, config, renewal, s3store, storage, store, vault
+from ssltui import (
+    bundle,
+    ca,
+    config,
+    renewal,
+    s3_setup,
+    s3store,
+    storage,
+    store,
+    tui,
+    vault,
+)
 from ssltui.s3 import S3Client, S3ConditionError, S3Error, S3NotFoundError
 from ssltui.storage import StorageError, StorageLockedError, WrongPassphraseError
 
@@ -939,3 +954,371 @@ def test_local_storage_is_the_default(tmp_path: Path) -> None:
     ca.issue_cert(root, "a.local")
     assert isinstance(storage.backend(root), storage.LocalBackend)
     assert not list(root.glob("s3_*")) and not storage.is_remote(root)
+
+
+# --- The init dialog --------------------------------------------------------
+
+
+class Dialog:
+    """The TUI's init dialog, driven by keys, on an empty data directory."""
+
+    def __init__(self, pilot: Pilot, remote: Remote) -> None:
+        self.pilot = pilot
+        self.remote = remote
+
+    @property
+    def screen(self) -> tui.InitCAScreen:
+        assert isinstance(self.pilot.app.screen, tui.InitCAScreen)
+        return self.pilot.app.screen
+
+    @property
+    def is_open(self) -> bool:
+        return isinstance(self.pilot.app.screen, tui.InitCAScreen)
+
+    @property
+    def error(self) -> str:
+        return str(self.screen.query_one("#error", Static).content)
+
+    async def fill(self, **values: str) -> None:
+        for field, value in values.items():
+            self.screen.query_one(f"#{field}", Input).value = value
+        await self.pilot.pause()
+
+    async def enter(self) -> None:
+        """Press Enter, and wait for the request it starts."""
+        await self.pilot.press("enter")
+        await self.pilot.app.workers.wait_for_complete()
+        await self.pilot.pause()
+
+    async def test(self, **changes: str) -> None:
+        """Choose S3, fill in working settings except for *changes*, and test."""
+        if self.screen._step == "local":
+            await self.pilot.press("down", "enter")
+            await self.pilot.pause()
+        assert self.screen._step == "s3"
+        service = self.remote.service
+        await self.fill(
+            **{
+                "s3_endpoint": service["endpoint"],
+                "s3_bucket": service["bucket"],
+                "s3_prefix": self.remote.prefix,
+                "s3_region": "auto",
+                "s3_key_id": service["access_key_id"],
+                "s3_secret": service["secret_access_key"],
+                **changes,
+            }
+        )
+        self.screen.query_one("#s3_endpoint").focus()
+        await self.enter()
+
+
+def _in_dialog(
+    remote: Remote,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: Callable[[Dialog], Coroutine],
+) -> None:
+    monkeypatch.setattr(config, "_override_dir", root)
+
+    async def run() -> None:
+        app = tui.SSLTuiApp()
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.press("i")
+            await pilot.pause()
+            await steps(Dialog(pilot, remote))
+
+    asyncio.run(run())
+
+
+def _fail(*args: object) -> None:
+    raise S3Error("connection reset")
+
+
+def _leftovers(root: Path) -> list[str]:
+    return sorted(p.name for p in root.iterdir() if p.name != ".lock")
+
+
+def test_dialog_creates_locally_by_default(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "a"
+
+    async def steps(dialog: Dialog) -> None:
+        await dialog.enter()
+        assert not dialog.is_open
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert config.ca_cert_path(root).exists()
+    assert not storage.is_remote(root)
+
+
+def test_dialog_never_creates_locally_once_s3_is_chosen(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "a"
+
+    async def steps(dialog: Dialog) -> None:
+        # Two quick Enters: the second comes before the dialog has moved on.
+        await dialog.pilot.press("down")
+        dialog.screen.action_create()
+        dialog.screen.action_create()
+        await dialog.pilot.pause()
+        assert dialog.screen._step == "s3"
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert not root.exists()
+
+
+def test_dialog_creates_in_s3(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "a"
+
+    async def steps(dialog: Dialog) -> None:
+        await dialog.test()
+        assert dialog.screen._step == "new"
+        assert not root.exists()
+        assert remote.keys() == []  # the test cleaned up after itself
+
+        await dialog.fill(passphrase="short", passphrase2="short")
+        await dialog.enter()
+        assert "at least 12" in dialog.error
+        await dialog.fill(passphrase=PASSPHRASE, passphrase2="something else")
+        await dialog.enter()
+        assert "differ" in dialog.error
+        await dialog.fill(passphrase2=PASSPHRASE, server_fqdn="x.dev", name_suffix="y")
+        await dialog.enter()
+        assert "x.dev" in dialog.error
+        assert _leftovers(root) == []
+        assert remote.keys() == []
+
+        await dialog.fill(server_fqdn="ca.local", name_suffix=".local")
+        await dialog.enter()
+        assert not dialog.is_open
+        # The same process can go on to issue certs.
+        ca.issue_cert(root, "app.local")
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert (root / "storage.json").exists()
+    assert (config.s3_credentials_path(root).stat().st_mode & 0o777) == 0o600
+    assert (config.ca_key_path(root).stat().st_mode & 0o777) == 0o600
+    assert ((root / "certs").stat().st_mode & 0o777) == 0o700
+    assert "encryption" in remote.head()
+    other = remote.machine("b")
+    assert _cns(other) == ["app.local", "ca.local"]
+    assert _files(other) == _files(root)
+
+
+def test_dialog_creates_unencrypted_only_when_told_to(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def steps(dialog: Dialog) -> None:
+        await dialog.test()
+        dialog.screen.query_one("#encrypt", Checkbox).focus()
+        await dialog.pilot.press("space")
+        await dialog.pilot.pause()
+        assert "anyone who can read" in dialog.error
+        await dialog.enter()
+        assert not dialog.is_open
+
+    _in_dialog(remote, tmp_path / "a", monkeypatch, steps)
+    assert "encryption" not in remote.head()
+
+
+def test_dialog_joins_the_ca_in_the_bucket(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = remote.machine("a")
+    ca.issue_cert(first, "app.local")
+    root = tmp_path / "b"
+
+    async def steps(dialog: Dialog) -> None:
+        await dialog.test()
+        assert dialog.screen._step == "join"
+        assert not dialog.screen.query_one("#ca-fields").display
+        await dialog.fill(passphrase="not the passphrase")
+        await dialog.enter()
+        assert "Wrong passphrase" in dialog.error
+        assert _leftovers(root) == []
+        await dialog.fill(passphrase=PASSPHRASE)
+        await dialog.enter()
+        assert not dialog.is_open
+        ca.issue_cert(root, "second.local")
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    storage.backend(first).refresh()
+    assert _files(first) == _files(root)
+    assert _cns(first) == ["app.local", "second.local"]
+
+
+def test_dialog_joins_an_unencrypted_ca_only_when_told_to(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.machine("a", "--no-encryption")
+    root = tmp_path / "b"
+
+    async def steps(dialog: Dialog) -> None:
+        await dialog.test()
+        assert "NOT encrypted" in str(dialog.screen.query_one("#found", Static).content)
+        await dialog.enter()
+        assert "not encrypted" in dialog.error
+        assert not root.exists()
+        await dialog.pilot.press("space")
+        await dialog.enter()
+        assert not dialog.is_open
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert _files(root) == _files(tmp_path / "a")
+
+
+def test_dialog_explains_what_is_wrong(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "a"
+    endpoint, bucket = remote.service["endpoint"], remote.service["bucket"]
+    cases = [
+        ({"s3_endpoint": "minio.local"}, "must be a URL"),
+        ({"s3_endpoint": "http://[bad"}, "must be a URL"),
+        ({"s3_endpoint": f"{endpoint}/{bucket}/"}, "out of the endpoint"),
+        ({"s3_bucket": ""}, "Invalid bucket"),
+        ({"s3_prefix": "../x"}, "Invalid prefix"),
+        ({"s3_key_id": ""}, "access key ID is missing"),
+        ({"s3_secret": "a b"}, "odd character"),
+        ({"s3_endpoint": "http://127.0.0.1:1"}, "No answer from S3"),
+    ]
+
+    async def steps(dialog: Dialog) -> None:
+        for changes, message in cases:
+            await dialog.test(**changes)
+            assert dialog.screen._step == "s3"
+            assert message in dialog.error
+        # Then it still works, once everything is right.
+        await dialog.test()
+        assert dialog.screen._step == "new"
+        await dialog.pilot.press("escape")
+        assert not dialog.is_open
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert not root.exists()
+
+
+def test_probe_names_a_missing_bucket(remote: Remote, tmp_path: Path) -> None:
+    settings = {
+        **{"endpoint": remote.service["endpoint"], "bucket": "ssltui-no-such-bucket"},
+        **{"region": "auto", "prefix": remote.prefix, "encrypted": True},
+    }
+    credentials = {k: remote.service[k] for k in ("access_key_id", "secret_access_key")}
+    with pytest.raises(StorageError, match="ssltui-no-such-bucket"):
+        s3_setup.probe(tmp_path, settings, credentials)
+
+
+@pytest.mark.skipif(
+    "SSLTUI_TEST_S3_ENDPOINT" not in os.environ,
+    reason="the in-memory server accepts any key",
+)
+def test_dialog_rejects_wrong_keys(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def steps(dialog: Dialog) -> None:
+        for field in ("s3_key_id", "s3_secret"):
+            await dialog.test(**{field: "0" * 32})
+            assert dialog.screen._step == "s3"
+            assert "access key" in dialog.error
+
+    _in_dialog(remote, tmp_path / "a", monkeypatch, steps)
+
+
+@pytest.mark.parametrize("reached", [False, True])
+def test_dialog_failed_upload_leaves_no_ca_here(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reached: bool
+) -> None:
+    root = tmp_path / "a"
+
+    async def steps(dialog: Dialog) -> None:
+        await dialog.test()
+        await dialog.fill(passphrase=PASSPHRASE, passphrase2=PASSPHRASE)
+        with monkeypatch.context() as patch:
+            # With *reached*, the CA gets there, but this machine never hears so.
+            _break_puts(patch, "head.json", after=reached)
+            if reached:
+                patch.setattr(S3Client, "get", _fail)
+            await dialog.enter()
+        assert dialog.screen._step == "s3"
+        assert "No CA was set up on this machine" in dialog.error
+        assert _leftovers(root) == []
+
+        await dialog.test()
+        assert dialog.screen._step == ("join" if reached else "new")
+        await dialog.enter()  # the passphrase is still filled in
+        assert not dialog.is_open
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert storage.is_remote(root)
+    assert remote.head()["generation"] == 1
+
+
+def test_dialog_leaves_an_existing_ca_alone(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "a"
+    ca.init_ca(root)
+    config.ca_cert_path(root).unlink()
+    before = config.ca_key_path(root).read_bytes()
+
+    async def steps(dialog: Dialog) -> None:
+        await dialog.test()
+        assert "already holds files of a CA" in dialog.error
+
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert config.ca_key_path(root).read_bytes() == before
+
+
+def test_dialog_can_be_left_during_the_test_but_not_the_upload(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "a"
+    release = threading.Event()
+    entered = threading.Event()
+
+    def held(real: Callable) -> Callable:
+        def call(*args):  # type: ignore[no-untyped-def]
+            entered.set()
+            assert release.wait(20)
+            return real(*args)
+
+        return call
+
+    monkeypatch.setattr(s3_setup, "probe", held(s3_setup.probe))
+    monkeypatch.setattr(s3_setup, "install", held(s3_setup.install))
+
+    async def start(dialog: Dialog) -> None:
+        release.clear()
+        entered.clear()
+        await dialog.pilot.press("enter")
+        assert await asyncio.to_thread(entered.wait, 20)
+
+    async def steps(dialog: Dialog) -> None:
+        release.set()
+        await dialog.test()
+        await dialog.fill(passphrase=PASSPHRASE, passphrase2=PASSPHRASE)
+        await start(dialog)
+        await dialog.pilot.press("escape", "enter")
+        assert dialog.is_open
+        release.set()
+        await dialog.pilot.app.workers.wait_for_complete()
+        await dialog.pilot.pause()
+        assert not dialog.is_open
+
+    async def leave(dialog: Dialog) -> None:
+        release.set()
+        await dialog.test(s3_bucket="")  # fills in the rest
+        await dialog.fill(s3_bucket=remote.service["bucket"])
+        await start(dialog)
+        await dialog.pilot.press("escape")
+        assert not dialog.is_open
+        release.set()
+
+    _in_dialog(remote, tmp_path / "b", monkeypatch, leave)
+    assert not (tmp_path / "b").exists()
+    _in_dialog(remote, root, monkeypatch, steps)
+    assert remote.head()["generation"] == 1

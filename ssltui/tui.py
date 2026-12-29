@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import logging
+import os
 import queue as _queue
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,11 +17,12 @@ from typing import TYPE_CHECKING
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.containers import Horizontal, ScrollableContainer, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
+    Checkbox,
     DataTable,
     Footer,
     Header,
@@ -30,7 +34,7 @@ from textual.widgets import (
     Static,
 )
 
-from ssltui import config, storage, store
+from ssltui import config, s3_setup, storage, store
 from ssltui.ca import (
     CAError,
     ca_expiry,
@@ -41,6 +45,7 @@ from ssltui.ca import (
     revoke_cert,
 )
 from ssltui.renewal import days_until_expiry
+from ssltui.storage import StorageError
 
 if TYPE_CHECKING:
     from ssltui.api import APIServer
@@ -210,9 +215,22 @@ class ErrorScreen(ModalScreen):
 # Init CA modal
 # ---------------------------------------------------------------------------
 
+_NO_ENCRYPTION_WARNING = (
+    "Without encryption, anyone who can read this bucket gets the CA key, all "
+    "private keys and the API token."
+)
+
 
 class InitCAScreen(ModalScreen):
-    """Modal to initialise the CA."""
+    """Modal to initialise the CA, on this machine or in S3-compatible storage.
+
+    ``_step`` is what the dialog shows:
+
+    - ``local``: the CA details; Create makes the CA on this machine.
+    - ``s3``: the S3 settings; Test tries them and leads to one of the next two.
+    - ``new``: the bucket has no CA yet. A passphrase and the CA details.
+    - ``join``: the bucket already holds a CA. Only its passphrase is needed.
+    """
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -222,17 +240,95 @@ class InitCAScreen(ModalScreen):
     DEFAULT_CSS = """
     InitCAScreen { align: center middle; }
     InitCAScreen > Vertical {
-        width: 90; height: auto;
+        width: 90; max-width: 100%; height: auto;
         background: $surface; border: thick $primary; padding: 1 2;
     }
+    InitCAScreen #fields, InitCAScreen #fields Vertical { height: auto; }
     InitCAScreen .title { text-align: center; text-style: bold; margin-bottom: 1; }
     InitCAScreen .hint { width: 100%; height: auto; color: $text-muted; margin-bottom: 1; }
+    InitCAScreen #found { width: 100%; height: auto; color: $success; margin-bottom: 1; }
     InitCAScreen #error { color: red; height: auto; }
+    InitCAScreen #error.busy { color: $text-muted; }
+    InitCAScreen #buttons { height: auto; }
     """
+
+    # Which groups of fields each step shows, and what its main button says.
+    _STEPS = {
+        "local": (("storage-fields", "ca-fields"), "Create CA"),
+        "s3": (("storage-fields", "s3-fields"), "Test connection"),
+        "new": (("found", "encrypt", "passphrase-fields", "ca-fields"), "Create CA"),
+        "join": (("found", "encrypt", "passphrase-fields"), "Join CA"),
+    }
+    _GROUPS = (
+        *("storage-fields", "s3-fields", "found"),
+        *("encrypt", "passphrase-fields", "ca-fields"),
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._step = "local"
+        self._busy = ""  # "testing" or "saving" while a request is under way
+        # As tested; the user cannot change these without testing again.
+        self._settings: dict = {}
+        self._credentials: dict = {}
+        self._found: bool | None = None  # see s3_setup.probe
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Label("Initialise Certificate Authority", classes="title")
+            with VerticalScroll(id="fields", can_focus=False):
+                yield from self._compose_storage()
+                yield Static("", id="found", markup=False)
+                yield Checkbox("Encrypt the CA before upload", value=True, id="encrypt")
+                yield from self._compose_passphrase()
+                yield from self._compose_ca()
+            yield Static("", id="error", markup=False)
+            with Horizontal(id="buttons"):
+                yield Button("Create CA", variant="primary", id="create")
+                yield Button("Back", id="back")
+                yield Button("Cancel", id="cancel")
+
+    def _compose_storage(self) -> ComposeResult:
+        with Vertical(id="storage-fields"):
+            yield Label("Keep the CA")
+            with RadioSet(id="storage"):
+                yield RadioButton("On this machine", value=True, id="local")
+                yield RadioButton("In S3-compatible storage", id="s3")
+        with Vertical(id="s3-fields"):
+            yield Label("Endpoint")
+            yield Input(
+                placeholder="e.g. https://<account>.r2.cloudflarestorage.com",
+                id="s3_endpoint",
+            )
+            yield Label("Bucket")
+            yield Input(id="s3_bucket")
+            yield Label("Folder in the bucket")
+            yield Input(value="ssltui", id="s3_prefix")
+            yield Label("Region (AWS needs the real one)")
+            yield Input(value="auto", id="s3_region")
+            yield Label("Access key ID")
+            yield Input(value=os.environ.get("AWS_ACCESS_KEY_ID", ""), id="s3_key_id")
+            yield Label("Secret access key")
+            yield Input(
+                value=os.environ.get("AWS_SECRET_ACCESS_KEY", ""),
+                password=True,
+                id="s3_secret",
+            )
+
+    def _compose_passphrase(self) -> ComposeResult:
+        with Vertical(id="passphrase-fields"):
+            yield Label("Passphrase")
+            yield Input(password=True, id="passphrase")
+            with Vertical(id="repeat-fields"):
+                yield Label("Repeat the passphrase")
+                yield Input(password=True, id="passphrase2")
+                yield Label(
+                    "At least 12 characters. If you lose it, the CA in S3 is lost too.",
+                    classes="hint",
+                )
+
+    def _compose_ca(self) -> ComposeResult:
+        with Vertical(id="ca-fields"):
             yield Label("CA Subject (DN)")
             yield Input(value=config.CA_SUBJECT, id="subject")
             yield Label("Dashboard / API server FQDN (optional)")
@@ -253,54 +349,267 @@ class InitCAScreen(ModalScreen):
             with RadioSet(id="key_type"):
                 yield RadioButton("EC P-384 (recommended)", value=True, id="ec")
                 yield RadioButton("RSA 4096", id="rsa")
-            yield Static("", id="error", markup=False)
-            with Horizontal():
-                yield Button("Create CA", variant="primary", id="create")
-                yield Button("Cancel", id="cancel")
 
     def on_mount(self) -> None:
-        inp = self.query_one("#subject", Input)
-        inp.focus()
-        inp.action_end()
+        self.query_one("#subject", Input).action_end()
+        self._show("local", focus="#storage")
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        self._do_create()
+    def on_resize(self) -> None:
+        # The fields scroll on a small terminal; the error and buttons stay.
+        self.query_one("#fields").styles.max_height = max(5, self.size.height - 13)
+
+    # --- Steps ---------------------------------------------------------------
+
+    def _show(self, step: str, focus: str, error: str = "") -> None:
+        self._step = step
+        shown, action = self._STEPS[step]
+        for group in self._GROUPS:
+            self.query_one(f"#{group}").display = group in shown
+        # A CA that is already encrypted leaves nothing to choose.
+        if step == "join" and self._found:
+            self.query_one("#encrypt").display = False
+        self.query_one("#repeat-fields").display = step == "new"
+        self.query_one("#back").display = step in ("new", "join")
+        button = self.query_one("#create", Button)
+        button.label = action
+        button.refresh(layout=True)  # the new label may be wider
+        self._show_passphrase()
+        self._show_error(error)
+        self.query_one("#fields").scroll_home(animate=False)
+        self.query_one(focus).focus()
+
+    def _show_passphrase(self) -> None:
+        encrypted = self.query_one("#encrypt", Checkbox).value
+        self.query_one("#passphrase-fields").display = encrypted and (
+            self._step == "new" or (self._step == "join" and bool(self._found))
+        )
+
+    def _show_error(self, text: str) -> None:
+        error = self.query_one("#error", Static)
+        error.remove_class("busy")
+        error.update(text)
+
+    def _set_busy(self, busy: str, text: str = "") -> None:
+        self._busy = busy
+        self.query_one("#fields").disabled = bool(busy)
+        self.query_one("#create", Button).disabled = bool(busy)
+        self.query_one("#back", Button).disabled = bool(busy)
+        self.query_one("#cancel", Button).disabled = busy == "saving"
+        self._show_error(text)
+        self.query_one("#error").set_class(bool(busy), "busy")
+
+    # --- Events --------------------------------------------------------------
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if event.radio_set.id != "storage":
+            return
+        if event.pressed.id == "s3":
+            self._show("s3", focus="#s3_endpoint")
+        else:
+            self._show("local", focus="#storage")
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        self._show_passphrase()
+        self._show_error("" if event.value else _NO_ENCRYPTION_WARNING)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
             self.action_cancel()
+        elif event.button.id == "back":
+            self._show("s3", focus="#s3_endpoint")
         else:
             self._do_create()
 
     def action_create(self) -> None:
-        # The Enter binding has priority, so it also fires on the Cancel button.
-        if self.focused is not None and self.focused.id == "cancel":
-            self.action_cancel()
+        # The Enter binding has priority, so it also fires on the other buttons
+        # and on a radio button that is only highlighted.
+        focused = self.focused
+        if isinstance(focused, Button):
+            focused.press()
+        elif isinstance(focused, RadioSet) and not self._highlighted_is_on(focused):
+            focused.action_toggle_button()
         else:
             self._do_create()
 
+    @staticmethod
+    def _highlighted_is_on(radio_set: RadioSet) -> bool:
+        return all(b.value for b in radio_set.query("RadioButton.-selected"))
+
     def action_cancel(self) -> None:
+        if self._busy == "saving":
+            return  # too late: the CA may be in the bucket at any moment
         self.dismiss(False)
 
     def _do_create(self) -> None:
-        subject = self.query_one("#subject", Input).value.strip()
-        server_fqdn = self.query_one("#server_fqdn", Input).value.strip()
-        name_suffix = self.query_one("#name_suffix", Input).value.strip()
+        if self._busy:
+            return
+        if self._step == "local":
+            # Keys can come in faster than the step follows the choice of S3.
+            if not self.query_one("#s3", RadioButton).value:
+                self._create_local()
+        elif self._step == "s3":
+            self._start_test()
+        else:
+            self._start_install()
+
+    # --- On this machine -----------------------------------------------------
+
+    def _ca_details(self) -> dict:
         rs = self.query_one("#key_type", RadioSet)
-        key_type = (
-            "rsa" if rs.pressed_button and rs.pressed_button.id == "rsa" else "ec"
-        )
+        return {
+            "key_type": (
+                "rsa" if rs.pressed_button and rs.pressed_button.id == "rsa" else "ec"
+            ),
+            "subject": self._value("subject") or None,
+            "server_fqdn": self._value("server_fqdn") or None,
+            "name_suffix": self._value("name_suffix") or None,
+        }
+
+    def _value(self, field: str) -> str:
+        return self.query_one(f"#{field}", Input).value.strip()
+
+    def _create_local(self) -> None:
         try:
-            init_ca(
-                _root(),
-                key_type=key_type,
-                subject=subject or None,
-                server_fqdn=server_fqdn or None,
-                name_suffix=name_suffix or None,
-            )
+            init_ca(_root(), **self._ca_details())
             self.dismiss(True)
         except CAError as exc:
-            self.query_one("#error", Static).update(str(exc))
+            self._show_error(str(exc))
+
+    # --- In S3 ---------------------------------------------------------------
+
+    def _start_test(self) -> None:
+        field = "s3_endpoint"
+        try:
+            endpoint = s3_setup.check_endpoint(self._value(field))
+            field = "s3_bucket"
+            bucket = s3_setup.check_name("bucket", self._value(field))
+            # Cloudflare shows the two together. Accepting that would store the
+            # CA in a folder named after the bucket.
+            if endpoint.endswith(f"/{bucket}"):
+                field = "s3_endpoint"
+                raise StorageError("Leave the bucket name out of the endpoint.")
+            field = "s3_prefix"
+            prefix = s3_setup.check_prefix(self._value(field))
+            field = "s3_region"
+            region = s3_setup.check_name("region", self._value(field))
+            field = "s3_secret" if self._value("s3_key_id") else "s3_key_id"
+            self._credentials = s3_setup.check_credentials(
+                self._value("s3_key_id"), self._value("s3_secret")
+            )
+            s3_setup.check_unused(_root())
+        except StorageError as exc:
+            self._show_error(str(exc))
+            self.query_one(f"#{field}").focus()
+            return
+        self._settings = {
+            "backend": "s3",
+            "endpoint": endpoint,
+            "bucket": bucket,
+            "region": region,
+            "prefix": prefix,
+            "encrypted": True,
+        }
+        self._set_busy("testing", "Testing the connection…")
+        self.run_worker(self._test())
+
+    async def _test(self) -> None:
+        # Leaving the dialog cancels this; the request then ends by itself.
+        try:
+            self._found = await asyncio.to_thread(
+                s3_setup.probe, _root(), self._settings, self._credentials
+            )
+        except (CAError, OSError, ValueError) as exc:
+            self._set_busy("")
+            self._show("s3", focus="#s3_endpoint", error=str(exc))
+            return
+        self._set_busy("")
+        where = self._where()
+        self.query_one("#encrypt", Checkbox).value = True
+        if self._found is None:
+            text = f"Connection works. There is no CA in {where} yet."
+        elif self._found:
+            text = (
+                f"Connection works. {where} already holds a CA. Give its passphrase "
+                "to use it on this machine too, or go back and pick another folder "
+                "for a new CA."
+            )
+        else:
+            text = (
+                f"Connection works. {where} already holds a CA, but it is NOT "
+                "encrypted: anyone who can write to the bucket could have put it "
+                "there. Turn encryption off to join it, only if you expected this."
+            )
+        self.query_one("#found", Static).update(text)
+        if self._found is None:
+            self._show("new", focus="#passphrase")
+        else:
+            self._show("join", focus="#passphrase" if self._found else "#encrypt")
+
+    def _where(self) -> str:
+        return f"{self._settings['bucket']}/{self._settings['prefix']}".rstrip("/")
+
+    def _start_install(self) -> None:
+        encrypted = self.query_one("#encrypt", Checkbox).value
+        passphrase = self.query_one("#passphrase", Input).value if encrypted else None
+        field = "passphrase"
+        try:
+            if self._step == "join" and encrypted and not self._found:
+                field = "encrypt"
+                raise StorageError("This CA is not encrypted.")
+            if passphrase is not None and self._step == "new":
+                s3_setup.check_strength(passphrase)
+                if self.query_one("#passphrase2", Input).value != passphrase:
+                    field = "passphrase2"
+                    raise StorageError("The passphrases differ.")
+        except StorageError as exc:
+            self._show_error(str(exc))
+            self.query_one(f"#{field}").focus()
+            return
+        create = None
+        if self._step == "new":
+            details = self._ca_details()
+
+            def create(root: Path) -> None:
+                init_ca(root, **details)
+
+        settings = {**self._settings, "encrypted": encrypted}
+        self._set_busy(
+            "saving",
+            "Creating and uploading the CA…" if create else "Fetching the CA…",
+        )
+        self.run_worker(self._install(settings, passphrase, create))
+
+    async def _install(
+        self,
+        settings: dict,
+        passphrase: str | None,
+        create: Callable[[Path], None] | None,
+    ) -> None:
+        try:
+            await asyncio.to_thread(
+                s3_setup.install,
+                *(_root(), settings, self._credentials, passphrase, create),
+            )
+        except (CAError, OSError, ValueError, sqlite3.Error) as exc:
+            self._set_busy("")
+            if create is not None and isinstance(exc, StorageError):
+                # The CA may have reached the bucket even so. A new test tells.
+                self._show(
+                    "s3",
+                    focus="#s3_endpoint",
+                    error=f"{exc}\nNo CA was set up on this machine. Test again to "
+                    "see if one reached the bucket.",
+                )
+            else:
+                self._show_error(str(exc))
+                self.query_one("#passphrase" if create is None else "#subject").focus()
+            return
+        text = f"{'Created' if create else 'Joined'} the CA in {self._where()}."
+        if settings["encrypted"]:
+            text += " Cron renewal needs 'ssltui s3 unattended'."
+        self.dismiss(True)
+        # Afterwards, or it would show on this screen, which is going away.
+        self.app.call_later(self.app.notify, text, timeout=10)
 
 
 # ---------------------------------------------------------------------------

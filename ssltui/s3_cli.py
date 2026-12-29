@@ -8,17 +8,13 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
-import re
 import sqlite3
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
-from ssltui import config, storage
+from ssltui import config, s3_setup, storage
 from ssltui.openssl import CAError
 from ssltui.storage import StorageError, StorageLockedError, WrongPassphraseError
-
-MIN_PASSPHRASE_LEN = 12
 
 _NO_ENCRYPTION_WARNING = """\
 WARNING: encryption is off. Anyone who can read this bucket gets the CA key, all
@@ -187,10 +183,10 @@ def _setup(root: Path, args: argparse.Namespace) -> None:
         )
     settings = {
         "backend": "s3",
-        "endpoint": _check_endpoint(args.endpoint),
-        "bucket": _check_name("bucket", args.bucket),
-        "region": _check_name("region", args.region),
-        "prefix": _check_prefix(args.prefix),
+        "endpoint": s3_setup.check_endpoint(args.endpoint),
+        "bucket": s3_setup.check_name("bucket", args.bucket),
+        "region": s3_setup.check_name("region", args.region),
+        "prefix": s3_setup.check_prefix(args.prefix),
         "encrypted": not args.no_encryption,
     }
     if args.passphrase_file:
@@ -200,7 +196,8 @@ def _setup(root: Path, args: argparse.Namespace) -> None:
         storage.read_passphrase_file(path)
         settings["passphrase_file"] = str(path)
 
-    backend = _s3(root, settings, _ask_credentials())
+    credentials = _ask_credentials()
+    backend = _s3(root, settings, credentials)
     joining = backend.exists()
     has_ca = (
         config.ca_key_path(root).exists()
@@ -244,15 +241,7 @@ def _setup(root: Path, args: argparse.Namespace) -> None:
             backend.join()
         else:
             backend.create()
-        config.write_json_private(
-            config.s3_credentials_path(root),
-            {
-                "access_key_id": backend.client.access_key_id,
-                "secret_access_key": backend.client.secret_access_key,
-            },
-        )
-        # Last: this is what switches the data directory to S3.
-        config.write_json_private(config.storage_settings_path(root), settings)
+        s3_setup.save_settings(root, settings, credentials)
 
     where = f"{settings['bucket']}/{settings['prefix']}".rstrip("/")
     print(f"OK {'joined the CA in' if joining else 'CA moved to'} {where}")
@@ -267,7 +256,7 @@ def _setup_passphrase(root: Path, settings: dict, confirm: bool) -> None:
     if settings.get("passphrase_file"):
         passphrase = storage.get_passphrase(root, settings)
         if confirm:
-            _check_strength(passphrase)
+            s3_setup.check_strength(passphrase)
         return
     if not sys.stdin.isatty():
         raise StorageError(
@@ -284,20 +273,13 @@ def _ask_new_passphrase() -> str:
     while True:
         first = getpass.getpass("New passphrase: ")
         try:
-            _check_strength(first)
+            s3_setup.check_strength(first)
         except StorageError as exc:
             print(exc, file=sys.stderr)
             continue
         if getpass.getpass("Repeat it: ") == first:
             return first
         print("They differ, try again.", file=sys.stderr)
-
-
-def _check_strength(passphrase: str) -> None:
-    if len(passphrase) < MIN_PASSPHRASE_LEN:
-        raise StorageError(
-            f"The passphrase must have at least {MIN_PASSPHRASE_LEN} characters."
-        )
 
 
 def _ask_credentials() -> dict:
@@ -309,37 +291,6 @@ def _ask_credentials() -> dict:
         key_id = input("Access key ID: ").strip()
         secret = getpass.getpass("Secret access key: ").strip()
     return {"access_key_id": key_id, "secret_access_key": secret}
-
-
-def _check_endpoint(raw: str) -> str:
-    url = urlsplit(raw.strip())
-    if (
-        url.scheme not in ("https", "http")
-        or not url.hostname
-        or url.username is not None
-        or url.query
-        or url.fragment
-    ):
-        raise StorageError(
-            "The endpoint must be a URL, such as "
-            "https://<account>.r2.cloudflarestorage.com"
-        )
-    return raw.strip().rstrip("/")
-
-
-def _check_name(what: str, value: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
-        raise StorageError(f"Invalid {what}: {value!r}")
-    return value
-
-
-def _check_prefix(value: str) -> str:
-    value = value.strip("/")
-    if value and not all(
-        re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", part) for part in value.split("/")
-    ):
-        raise StorageError(f"Invalid prefix: {value!r}")
-    return value
 
 
 def _status(root: Path, settings: dict) -> int:
@@ -398,7 +349,7 @@ def _passphrase(root: Path, settings: dict, args: argparse.Namespace) -> None:
     if args.new_passphrase_file:
         path = Path(args.new_passphrase_file).expanduser().resolve()
         new = storage.read_passphrase_file(path)
-        _check_strength(new)
+        s3_setup.check_strength(new)
     elif sys.stdin.isatty():
         path = None
         new = _ask_new_passphrase()
