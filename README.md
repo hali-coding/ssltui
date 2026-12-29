@@ -134,6 +134,18 @@ serial / CRL-number counters — lives in the single SQLite database `ca.db`.
 It runs in WAL mode so the TUI, the cron `renew` job, and the Flask API can
 read and write concurrently without explicit file locking.
 
+### Keeping the CA in S3
+
+The CA is local by default. Optionally, an S3-compatible bucket (Cloudflare R2,
+MinIO, AWS S3) can be the main store, so several machines can share one CA:
+
+```bash
+ssltui s3 setup --endpoint https://<account>.r2.cloudflarestorage.com --bucket my-bucket
+```
+
+What goes to the bucket is encrypted with a passphrase unless you turn that off.
+See [S3.md](docs/S3.md).
+
 ## Using the TUI
 
 The interactive TUI is the default mode (`ssltui`). Press **i** to
@@ -260,7 +272,9 @@ installer prints:
 0 3 * * * $HOME/.local/bin/ssltui renew >> $HOME/.local/share/ssltui/renewal.log 2>&1
 ```
 
-The same run also refreshes the CRL when it is close to expiry.
+The same run also refreshes the CRL when it is close to expiry. If the CA is kept
+in S3 with encryption, cron also needs a
+[passphrase file](docs/S3.md#unattended-use).
 
 ## API mode
 
@@ -487,6 +501,10 @@ Run the tests (the TUI tests are skipped if `tmux` is not installed):
 ```bash
 uv run pytest
 ```
+
+The S3 tests use a small in-memory server. To run them against a real service,
+set `SSLTUI_TEST_S3_ENDPOINT`, `SSLTUI_TEST_S3_BUCKET`, `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`. They only touch `ssltui-test/` in that bucket.
 
 CI runs the same `ruff check`, `ruff format --check`, and `pytest` on every pull
 request against `main` (see [.github/workflows/pr.yaml](.github/workflows/pr.yaml)).

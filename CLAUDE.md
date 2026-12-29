@@ -82,6 +82,7 @@ ssltui status                       # print expiry table, exit 0 if all ok
 ssltui get --cn foo.local --what cert  # print/save a cert, key, chain, or full bundle
 ssltui getroot                      # print the root CA certificate (PEM) to stdout
 ssltui audit                        # print the full stored event log
+ssltui s3 setup|status|sync|...     # keep the CA in S3-compatible storage
 ```
 
 Subcommands, not `--flag` forms — `--dir PATH` (data dir override) is the only
@@ -115,6 +116,9 @@ $SSLTUI_DIR/
 ├── api_token       # generated API/dashboard bearer token (chmod 600)
 ├── .lock           # lock file for cert and CRL changes (empty)
 ├── renewal.log     # output of the cron renewal job, if configured
+├── storage.json    # S3 mode only: bucket settings (absent = local)
+├── s3_credentials.json  # S3 mode only: access keys (chmod 600)
+├── s3_state.json   # S3 mode only: which snapshot this copy matches
 └── ca.crl          # CRL history (PEM; created at init, a new block is appended on
                     # each revocation and by `renew` near expiry; last block is current)
 ```
@@ -146,6 +150,36 @@ Events record lifecycle actions (`issue`, `renew`, `revoke`) and every private
 each tagged with the originating `method`
 (`api` / `tui` / `cli` / `cron`). The events table is the system of record for
 the dashboard and TUI live activity logs.
+
+### Storage backends (`storage.py`)
+
+The data dir always holds a complete, usable copy of the CA, so readers keep
+opening plain files. A backend only decides what happens around a change:
+`ca._ca_lock` takes the `flock` and enters `storage.backend(root).transaction()`.
+**Every change to certs or the CRL must go through `_ca_lock`.**
+
+- `LocalBackend` (default, no `storage.json`): does nothing.
+- `S3Backend` (`s3store.py`): pulls if the bucket is ahead, runs the change, then
+  uploads. If anything fails, the data dir is put back as it was. Always call this
+  mode `s3`; Cloudflare R2 is one of the services it works with.
+
+Design of S3 mode, details in `docs/S3.md`:
+
+- One change = one immutable snapshot of the whole CA (`bundle.py`) plus a
+  conditional PUT of `head.json` (`If-Match`). That PUT is the only commit point.
+- Encryption (`vault.py`) is on unless `--no-encryption`. scrypt locks a random
+  data key; `openssl enc` AES-256-CTR plus HMAC-SHA256 from the stdlib encrypts
+  the data, because `openssl enc` has no AEAD mode. Secrets reach openssl on a
+  file descriptor, never in argv. The whole snapshot is encrypted, because cert
+  file names would reveal the hosts.
+- A machine set up with encryption refuses an unencrypted CA, a changed
+  `head.json`, and a state older than its own copy.
+- The live `ca.db` is replaced inside one SQLite transaction (`store.import_db`),
+  never by swapping the file under open readers.
+- Events written outside `_ca_lock` (`key_download`, `invalid_request`) stay local
+  until the next change or `flush()`, and survive a pull.
+- `s3.py` is a small SigV4 client on `urllib`, so S3 needs no extra dependency.
+- `StorageError` is a `CAError`; the API maps it to 503.
 
 ## Renewal
 
@@ -191,7 +225,7 @@ Renewal threshold: renew if cert expires within 30 days (configurable). The `ren
 
 - Python 3.11+ minimum (uses `tomllib`, `match` statements acceptable).
 - Minimal dependencies: standard library, plus `textual` (TUI) and an optional `flask` extra (API/dashboard). No third-party cryptography library — all key/cert work goes through the `openssl` CLI.
-- All `openssl` calls go through a single `ca.run_openssl(args, input=None)` helper that captures stderr and raises a typed `CAError` on non-zero exit.
+- All `openssl` calls go through a single `openssl.run_openssl(args, input=None, secret=None)` helper that captures stderr and raises a typed `CAError` on non-zero exit.
 - Textual layout uses a screen stack: each screen is a `Screen`/`ModalScreen` subclass that builds its widgets in `compose()`, declares `BINDINGS`, and responds via `on_*` event handlers and `action_*` methods. Navigation is `push_screen` / `pop_screen` (dismiss).
 - Secrets (private keys) are never logged or printed to stdout in any mode.
 - File permissions enforced immediately after write: keys → 0o600, certs → 0o644, directories → 0o700.

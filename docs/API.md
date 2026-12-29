@@ -260,6 +260,7 @@ HTTP status code:
 | `404 Not Found` | No certificate exists for the given CN, or the file is missing |
 | `409 Conflict` | A certificate for the requested `cn` already exists |
 | `500 Internal Server Error` | Unexpected server error (`{ "error": "Internal server error" }`) |
+| `503 Service Unavailable` | The CA is [kept in S3](S3.md) and the change could not be stored there; nothing was changed |
 
 ```json
 { "error": "No cert found for CN='unknown.local'" }
