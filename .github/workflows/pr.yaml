@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]   # oldest supported, and the main one
+        python: ["3.12", "3.13"]   # oldest supported, and the main one
     steps:
       - uses: actions/checkout@v7
         with:
