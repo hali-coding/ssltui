@@ -180,6 +180,10 @@ Design of S3 mode, details in `docs/S3.md`:
   never by swapping the file under open readers.
 - Events written outside `_ca_lock` (`key_download`, `invalid_request`) stay local
   until the next change or `flush()`, and survive a pull.
+- `s3_setup.py` checks what the user typed, for `ssltui s3 setup` and the TUI's init
+  dialog, and tests the service for the dialog. The dialog creates or joins a CA in a staging
+  directory and moves it into place only once it is stored, so a failure leaves
+  nothing behind. It never joins or overwrites a CA without asking.
 - `s3.py` is a small SigV4 client on `urllib`, so S3 needs no extra dependency.
 - `StorageError` is a `CAError`; the API maps it to 503.
 

@@ -15,7 +15,9 @@ view certificates.
 
 ## Initialising the CA
 
-Press **i** to open the Init CA form:
+Press **i** to open the Init CA form. First choose where to keep the CA: on this
+machine (the default) or in [S3-compatible storage](#in-s3-compatible-storage).
+Then fill in the CA details:
 
 - **CA Subject (DN)** — the root certificate's distinguished name.
 - **Dashboard / API server FQDN** — optional; issues a default HTTPS cert for
@@ -30,6 +32,22 @@ Press **i** to open the Init CA form:
 
 If you also supply a server FQDN, it must satisfy the suffix too, otherwise init
 fails with a clear error.
+
+### In S3-compatible storage
+
+Choose it with **↓** and **Enter**, and fill in the endpoint, bucket, folder, region
+and access key. If `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set, the key is
+filled in already. **Test connection** then checks the settings by writing and
+deleting a small object, and says which setting is wrong if that fails. Nothing is
+created before the test passes. What comes next depends on the bucket:
+
+- **No CA in that folder yet**: choose a passphrase, fill in the CA details and
+  create the CA. It is encrypted before upload unless you turn that off.
+- **A CA is already there**: give its passphrase to join it from this machine, or go
+  back and pick another folder. It is never overwritten.
+
+If the upload fails, no CA is left on this machine. To move a CA that already exists
+here to S3, use `ssltui s3 setup`. See [S3.md](S3.md) for how S3 storage works.
 
 ## Issuing a certificate
 
@@ -99,7 +117,7 @@ work against another CA.
 
 | Key | Action |
 |-----|--------|
-| `Enter` | Issue form: advance to the next field, submit on Validity. Init CA form: create the CA straight away, from any field |
+| `Enter` | Issue form: advance to the next field, submit on Validity. Init CA form: create the CA, or test the S3 settings, straight away from any field. On a radio button that is highlighted but not chosen: choose it |
 | `Esc` | Cancel |
 
 ## API server screen
