@@ -113,6 +113,7 @@ $SSLTUI_DIR/
 │   │   └── chain.crt  # cert + CA bundled
 │   └── ...
 ├── api_token       # generated API/dashboard bearer token (chmod 600)
+├── .lock           # lock file for cert and CRL changes (empty)
 ├── renewal.log     # output of the cron renewal job, if configured
 └── ca.crl          # CRL history (PEM; created at init, a new block is appended on
                     # each revocation and by `renew` near expiry; last block is current)
@@ -126,6 +127,14 @@ replacing the earlier `index.json`. WAL mode plus a busy timeout let the TUI,
 the cron `renew` process, and the multi-threaded Flask API read and write
 concurrently without explicit file locking. Cert/key material itself stays as
 flat PEM files under `certs/<cn>/`.
+
+SQLite does not cover those files or `ca.crl`, so issue, renew, revoke and CRL
+generation hold an `flock` on `.lock` in the data dir (`ca._ca_lock`). New certs
+are built in a staging directory in the data dir and moved into place only when
+complete; if recording them fails, the previous files are put back. A failed
+renewal therefore leaves the old cert usable and still due. Paths are derived
+with `config.cert_file`, not read from the stored metadata, so the data dir can
+be moved.
 
 Tables: `certs` (CN → metadata JSON), `revoked` (serial → JSON), `events`
 (`id`, `ts`, `type`, `cn`, `method`, `detail`), and `meta` (serial, crl_number,

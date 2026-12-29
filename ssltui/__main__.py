@@ -164,6 +164,10 @@ def _cmd_renew(args) -> None:
     root = config.data_dir()
     exit_code = 0
 
+    if not config.ca_key_path(root).exists():
+        print(f"ERROR: CA not initialised at {root}.", file=sys.stderr)
+        sys.exit(1)
+
     if args.cert:
         try:
             renew_cert(root, args.cert, method="cron")
@@ -193,7 +197,7 @@ def _cmd_renew(args) -> None:
 
 def _cmd_status() -> None:
     from ssltui import config, store
-    from ssltui.renewal import days_until_expiry
+    from ssltui.renewal import days_until_expiry, parse_expiry
 
     root = config.data_dir()
     certs = store.list_certs(root)
@@ -206,7 +210,7 @@ def _cmd_status() -> None:
     print(fmt.format("CN", "DAYS", "EXPIRY"))
     print("-" * 65)
     any_bad = False
-    for cert in sorted(certs, key=lambda c: c["expiry"]):
+    for cert in sorted(certs, key=lambda c: parse_expiry(c["expiry"])):
         days = days_until_expiry(cert["expiry"])
         flag = " [WARN]" if days <= 30 else ""
         if days < 0:
@@ -386,14 +390,15 @@ def _cmd_get(args) -> None:
         print(f"ERROR: no cert found for CN={cn!r}", file=sys.stderr)
         sys.exit(1)
 
-    if what == "cert":
-        data = Path(entry["cert"]).read_bytes()
-    elif what == "key":
-        data = Path(entry["key"]).read_bytes()
-    elif what == "chain":
-        data = Path(entry["chain"]).read_bytes()
-    else:  # full
-        data = Path(entry["chain"]).read_bytes() + Path(entry["key"]).read_bytes()
+    names = {
+        "cert": ["cert.crt"],
+        "key": ["cert.key"],
+        "chain": ["chain.crt"],
+        "full": ["chain.crt", "cert.key"],
+    }[what]
+    data = b"".join(
+        config.cert_file(root, entry["cn"], name).read_bytes() for name in names
+    )
 
     # Audit before releasing the key, so an export can never go unrecorded.
     if what in ("key", "full"):
@@ -407,9 +412,11 @@ def _cmd_get(args) -> None:
 
     if out_path:
         out = Path(out_path)
-        out.write_bytes(data)
-        mode = 0o600 if what in ("key", "full") else 0o644
-        out.chmod(mode)
+        if what in ("key", "full"):
+            config.write_private(out, data)
+        else:
+            out.write_bytes(data)
+            out.chmod(0o644)
         print(f"Written to {out}")
     else:
         if what in ("key", "full") and sys.stdout.isatty():

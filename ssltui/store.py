@@ -151,6 +151,23 @@ def add_cert(root: Path, metadata: dict) -> None:
         _bump_version(conn)
 
 
+def record_issued(
+    root: Path, metadata: dict, event_type: str, method: str | None
+) -> None:
+    """Store a newly signed cert and its audit event in one transaction."""
+    with _connect(root) as conn:
+        conn.execute(
+            "INSERT INTO certs (cn, data) VALUES (?, ?) "
+            "ON CONFLICT(cn) DO UPDATE SET data = excluded.data",
+            (metadata["cn"], json.dumps(metadata)),
+        )
+        conn.execute(
+            "INSERT INTO events (ts, type, cn, method) VALUES (?, ?, ?, ?)",
+            (datetime.now(UTC).isoformat(), event_type, metadata["cn"], method),
+        )
+        _bump_version(conn)
+
+
 def remove_cert(root: Path, cn: str) -> None:
     with _connect(root) as conn:
         conn.execute("DELETE FROM certs WHERE cn = ?", (cn,))

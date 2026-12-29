@@ -36,14 +36,16 @@ jobs:
       - name: Sync dependencies
         run: uv sync --all-extras
       - name: Run tests
+        # bash turns on pipefail; without it, tee hides failing tests.
+        shell: bash
         run: |
           which tmux > /dev/null || sudo apt install -y tmux
           mkdir -p test-results
-          echo "::startgroup::Running tests"
+          echo "::group::Running tests"
           uv run --all-extras pytest -v \
             --junitxml=test-results/junit.xml \
             | tee test-results/pytest.log
-          echo "::endgroup::Running tests"
+          echo "::endgroup::"
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v7

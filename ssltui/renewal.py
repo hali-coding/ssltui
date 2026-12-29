@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -9,14 +10,14 @@ from ssltui import config, store
 from ssltui.ca import CAError, renew_cert
 
 
-def _parse_expiry(expiry_str: str) -> datetime:
+def parse_expiry(expiry_str: str) -> datetime:
     """Parse the openssl 'notAfter' date string to a UTC datetime."""
     # Format: "Jun 13 12:00:00 2026 GMT"
     return datetime.strptime(expiry_str, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
 
 
 def days_until_expiry(expiry_str: str) -> int:
-    exp = _parse_expiry(expiry_str)
+    exp = parse_expiry(expiry_str)
     delta = exp - datetime.now(UTC)
     return delta.days
 
@@ -44,7 +45,8 @@ def renew_all(
         try:
             renew_cert(root, cn, method="cron")
             results.append((cn, True, "renewed"))
-        except CAError as exc:
+        except (CAError, OSError, ValueError, sqlite3.Error) as exc:
+            # One bad cert must not stop the rest from being renewed.
             results.append((cn, False, str(exc)))
     return results
 

@@ -6,12 +6,16 @@ logged or printed.
 
 from __future__ import annotations
 
+import fcntl
+import ipaddress
 import os
 import secrets
 import shutil
 import socket
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -24,6 +28,10 @@ from ssltui import config
 
 class CAError(Exception):
     """Raised when an openssl command fails or the CA is in an invalid state."""
+
+
+class CertExistsError(CAError):
+    """Raised when a cert already exists and replacing it was not asked for."""
 
 
 # ---------------------------------------------------------------------------
@@ -42,6 +50,34 @@ def run_openssl(args: list[str], input: bytes | None = None) -> bytes:
     if result.returncode != 0:
         raise CAError(result.stderr.decode(errors="replace").strip())
     return result.stdout
+
+
+@contextmanager
+def _ca_lock(root: Path) -> Iterator[None]:
+    """Serialise operations that change cert files or the CRL.
+
+    SQLite only protects the metadata. Without this, two renewals of one CN can
+    leave a key that does not match its cert, a renewal can bring back a cert
+    that is being revoked, and two revocations can publish a CRL that lacks one
+    of them. Works across processes and threads; not re-entrant.
+    """
+    with open(config.lock_path(root), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _generate_key(key_type: str, dest: Path) -> None:
+    """Generate a private key of *key_type* at *dest* (mode 0600)."""
+    if key_type == "ec":
+        algorithm, option = "EC", f"ec_paramgen_curve:{config.EC_CURVE}"
+    elif key_type == "rsa":
+        algorithm, option = "RSA", f"rsa_keygen_bits:{config.RSA_BITS}"
+    else:
+        raise CAError(f"Unknown key type: {key_type!r}. Use 'ec' or 'rsa'.")
+    run_openssl(
+        ["genpkey", "-algorithm", algorithm, "-pkeyopt", option, "-out", str(dest)]
+    )
+    dest.chmod(0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -74,8 +110,15 @@ def init_ca(
     except ValueError as exc:
         raise CAError(str(exc)) from exc
 
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    (root / "certs").mkdir(mode=0o700, exist_ok=True)
+    # Check everything the user typed before creating anything: once ca.key and
+    # ca.crt exist, a second attempt is refused.
+    server_fqdn = (server_fqdn or "").strip()
+    if server_fqdn:
+        try:
+            server_fqdn = config.validate_cn(server_fqdn)
+        except ValueError as exc:
+            raise CAError(str(exc)) from exc
+        _enforce_name_suffix(name_suffix, server_fqdn, _build_san_list(server_fqdn, []))
 
     key_path = config.ca_key_path(root)
     cert_path = config.ca_cert_path(root)
@@ -84,89 +127,73 @@ def init_ca(
         raise CAError(
             "CA already initialised. Delete ca.key and ca.crt to reinitialise."
         )
+    if key_path.exists() or cert_path.exists():
+        found, missing = (
+            (key_path, cert_path) if key_path.exists() else (cert_path, key_path)
+        )
+        raise CAError(
+            f"{found.name} exists but {missing.name} is missing. Restore "
+            f"{missing.name}, or delete {found.name} to create a new CA."
+        )
+
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / "certs").mkdir(mode=0o700, exist_ok=True)
 
     if subject is None:
         subject = config.CA_SUBJECT
 
-    # --- Generate key ---
-    if key_type == "ec":
+    # Build the key and certificate aside, so a failure leaves no half-made CA.
+    with tempfile.TemporaryDirectory(dir=root, prefix=".init-") as _tmp:
+        new_key = Path(_tmp) / "ca.key"
+        new_cert = Path(_tmp) / "ca.crt"
+        _generate_key(key_type, new_key)
         run_openssl(
             [
-                "genpkey",
-                "-algorithm",
-                "EC",
-                "-pkeyopt",
-                f"ec_paramgen_curve:{config.EC_CURVE}",
+                "req",
+                "-new",
+                "-x509",
+                "-key",
+                str(new_key),
                 "-out",
-                str(key_path),
+                str(new_cert),
+                "-days",
+                str(config.CA_VALIDITY_DAYS),
+                "-subj",
+                subject,
+                "-sha384",
+                "-extensions",
+                "v3_ca",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext",
+                "subjectKeyIdentifier=hash",
             ]
         )
-    elif key_type == "rsa":
-        run_openssl(
-            [
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                f"rsa_keygen_bits:{config.RSA_BITS}",
-                "-out",
-                str(key_path),
-            ]
-        )
-    else:
-        raise CAError(f"Unknown key type: {key_type!r}. Use 'ec' or 'rsa'.")
+        new_cert.chmod(0o644)
+        os.replace(new_key, key_path)
+        os.replace(new_cert, cert_path)
 
-    key_path.chmod(0o600)
-
-    # --- Self-sign CA certificate ---
-    run_openssl(
-        [
-            "req",
-            "-new",
-            "-x509",
-            "-key",
-            str(key_path),
-            "-out",
-            str(cert_path),
-            "-days",
-            str(config.CA_VALIDITY_DAYS),
-            "-subj",
-            subject,
-            "-sha384",
-            "-extensions",
-            "v3_ca",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-            "-addext",
-            "subjectKeyIdentifier=hash",
-        ]
-    )
-    cert_path.chmod(0o644)
     generate_crl(root)
-
-    token_path = config.api_token_path(root)
-    token_path.write_text(secrets.token_hex(32))
-    token_path.chmod(0o600)
+    config.write_private(
+        config.api_token_path(root), secrets.token_hex(32).encode("ascii")
+    )
 
     # Persist the name-suffix policy before issuing anything so the default
-    # server cert below is validated against it too.
-    if name_suffix:
-        from ssltui.store import set_name_suffix
+    # server cert below is validated against it too. Both settings are written
+    # even when blank: ca.db may still hold those of an earlier CA.
+    from ssltui.store import set_name_suffix, set_server_fqdn
 
-        set_name_suffix(root, name_suffix)
+    set_name_suffix(root, name_suffix or None)
+    set_server_fqdn(root, None)
 
     # --- Default dashboard/API server certificate ---
-    if server_fqdn:
-        server_fqdn = server_fqdn.strip()
     if server_fqdn:
         # Include the host's local IPs as SANs so the dashboard/API can be
         # reached over a raw IP (e.g. https://192.168.1.10:8443) and not just
         # the FQDN.
         issue_cert(root, cn=server_fqdn, sans=local_ip_sans(), key_type=key_type)
-        from ssltui.store import set_server_fqdn
-
         set_server_fqdn(root, server_fqdn)
 
 
@@ -182,16 +209,56 @@ def issue_cert(
     key_type: str = "ec",
     validity_days: int = config.LEAF_VALIDITY_DAYS,
     method: str = "tui",
-    event_type: str = "issue",
+    replace: bool = True,
 ) -> dict:
     """Issue a signed leaf certificate.
 
     Returns the metadata dict that was written to the store. ``method`` records
-    which interface triggered the issue (api/tui/cli/cron); ``event_type`` lets
-    renew_cert log a ``renew`` instead of a duplicate ``issue``.
+    which interface triggered the issue (api/tui/cli/cron). With
+    ``replace=False`` an existing cert for *cn* raises CertExistsError; the check
+    is made under the CA lock, so two requests at once cannot both pass it.
     """
+    from ssltui.store import get_cert
+
+    _require_ca(root)
+    if validity_days < 1:
+        raise CAError("Validity must be at least 1 day.")
+    with _ca_lock(root):
+        if not replace and get_cert(root, cn.strip()) is not None:
+            raise CertExistsError(
+                f"a certificate for {cn.strip()!r} already exists; "
+                "revoke it before issuing a new one"
+            )
+        return _issue(root, cn, sans, key_type, validity_days, method, "issue")
+
+
+def _require_ca(root: Path) -> None:
     if not config.ca_key_path(root).exists():
         raise CAError("CA not initialised. Run init_ca() first.")
+
+
+def _issue(
+    root: Path,
+    cn: str,
+    sans: list[str] | None,
+    key_type: str,
+    validity_days: int,
+    method: str,
+    event_type: str,
+) -> dict:
+    """Sign a new key and cert for *cn* and install them. Needs the CA lock.
+
+    Everything is built in a staging directory first. Files already in place for
+    this CN are only replaced once the new ones are complete, and are put back if
+    recording the new cert fails.
+    """
+    from ssltui.store import (
+        get_cert,
+        get_name_suffix,
+        list_certs,
+        next_serial,
+        record_issued,
+    )
 
     try:
         cn = config.validate_cn(cn)
@@ -199,132 +266,119 @@ def issue_cert(
         raise CAError(str(exc)) from exc
 
     validity_days = min(validity_days, config.LEAF_VALIDITY_MAX)
-
     san_list = _build_san_list(cn, sans)
-    _enforce_name_suffix(root, cn, san_list)
-    san_ext = ",".join(san_list)
+    _enforce_name_suffix(get_name_suffix(root), cn, san_list)
+
+    if get_cert(root, cn) is None:
+        for other in list_certs(root):
+            if config.same_cert_dir(cn, other["cn"]):
+                raise CAError(
+                    f"{cn!r} would share its files with the existing "
+                    f"certificate for {other['cn']!r}."
+                )
 
     cert_dir = config.cert_dir(root, cn)
-    cert_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    key_path = cert_dir / "cert.key"
-    csr_path = cert_dir / "cert.csr"
-    cert_path = cert_dir / "cert.crt"
-    chain_path = cert_dir / "chain.crt"
-
-    # --- Generate key ---
-    if key_type == "ec":
-        run_openssl(
-            [
-                "genpkey",
-                "-algorithm",
-                "EC",
-                "-pkeyopt",
-                f"ec_paramgen_curve:{config.EC_CURVE}",
-                "-out",
-                str(key_path),
-            ]
-        )
-    elif key_type == "rsa":
-        run_openssl(
-            [
-                "genpkey",
-                "-algorithm",
-                "RSA",
-                "-pkeyopt",
-                f"rsa_keygen_bits:{config.RSA_BITS}",
-                "-out",
-                str(key_path),
-            ]
-        )
-    else:
-        raise CAError(f"Unknown key type: {key_type!r}.")
-
-    key_path.chmod(0o600)
-
-    # --- Generate CSR ---
-    run_openssl(
-        [
-            "req",
-            "-new",
-            "-key",
-            str(key_path),
-            "-out",
-            str(csr_path),
-            "-subj",
-            f"/CN={cn}",
-            "-sha384",
-        ]
-    )
-
-    # --- Sign with CA using a temporary ext file ---
-    ext_content = _build_ext_file(san_ext)
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".ext", delete=False) as f:
-        f.write(ext_content)
-        ext_file = f.name
-
-    from ssltui.store import next_serial
-
-    serial_num = next_serial(root)
-
     try:
-        run_openssl(
-            [
-                "x509",
-                "-req",
-                "-in",
-                str(csr_path),
-                "-CA",
-                str(config.ca_cert_path(root)),
-                "-CAkey",
-                str(config.ca_key_path(root)),
-                "-set_serial",
-                str(serial_num),
-                "-out",
-                str(cert_path),
-                "-days",
-                str(validity_days),
-                "-sha384",
-                "-extfile",
-                ext_file,
-                "-extensions",
-                "req_ext",
-            ]
-        )
-    finally:
-        os.unlink(ext_file)
-        csr_path.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=root, prefix=".issue-") as _tmp:
+            staging = Path(_tmp)
+            key_path = staging / "cert.key"
+            csr_path = staging / "cert.csr"
+            cert_path = staging / "cert.crt"
+            chain_path = staging / "chain.crt"
+            ext_path = staging / "cert.ext"
 
-    cert_path.chmod(0o644)
+            _generate_key(key_type, key_path)
+            run_openssl(
+                [
+                    "req",
+                    "-new",
+                    "-key",
+                    str(key_path),
+                    "-out",
+                    str(csr_path),
+                    "-subj",
+                    f"/CN={cn}",
+                    "-sha384",
+                ]
+            )
 
-    # --- Build chain (leaf + CA) ---
-    ca_cert_data = config.ca_cert_path(root).read_bytes()
-    chain_path.write_bytes(cert_path.read_bytes() + ca_cert_data)
-    chain_path.chmod(0o644)
+            ext_path.write_text(_build_ext_file(",".join(san_list)))
+            run_openssl(
+                [
+                    "x509",
+                    "-req",
+                    "-in",
+                    str(csr_path),
+                    "-CA",
+                    str(config.ca_cert_path(root)),
+                    "-CAkey",
+                    str(config.ca_key_path(root)),
+                    "-set_serial",
+                    str(next_serial(root)),
+                    "-out",
+                    str(cert_path),
+                    "-days",
+                    str(validity_days),
+                    "-sha384",
+                    "-extfile",
+                    str(ext_path),
+                    "-extensions",
+                    "req_ext",
+                ]
+            )
+            cert_path.chmod(0o644)
 
-    # --- Read serial and expiry from the signed cert ---
-    serial = _read_serial(cert_path)
-    expiry = _read_expiry(cert_path)
+            # Chain is leaf + CA.
+            chain_path.write_bytes(
+                cert_path.read_bytes() + config.ca_cert_path(root).read_bytes()
+            )
+            chain_path.chmod(0o644)
 
-    metadata = {
-        "cn": cn,
-        "sans": san_list,
-        "key_type": key_type,
-        "serial": serial,
-        "issued": datetime.now(UTC).isoformat(),
-        "expiry": expiry,
-        "validity_days": validity_days,
-        "cert": str(cert_path),
-        "key": str(key_path),
-        "chain": str(chain_path),
-    }
+            metadata = {
+                "cn": cn,
+                "sans": san_list,
+                "key_type": key_type,
+                "serial": _read_serial(cert_path),
+                "issued": datetime.now(UTC).isoformat(),
+                "expiry": _read_expiry(cert_path),
+                "validity_days": validity_days,
+                "cert": str(cert_dir / "cert.crt"),
+                "key": str(cert_dir / "cert.key"),
+                "chain": str(cert_dir / "chain.crt"),
+            }
 
-    from ssltui.store import add_cert, add_event
-
-    add_cert(root, metadata)
-    add_event(root, event_type, cn=cn, method=method)
+            with _installed(staging, cert_dir):
+                record_issued(root, metadata, event_type, method)
+    except OSError as exc:
+        raise CAError(f"Could not write certificate files: {exc}") from exc
 
     return metadata
+
+
+@contextmanager
+def _installed(staging: Path, cert_dir: Path) -> Iterator[None]:
+    """Move the staged files into *cert_dir*, undoing it if the body raises."""
+    names = ("cert.key", "cert.crt", "chain.crt")
+    created = not cert_dir.exists()
+    cert_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup = staging / "old"
+    backup.mkdir()
+    for name in names:
+        if (cert_dir / name).exists():
+            shutil.copy2(cert_dir / name, backup / name)
+    try:
+        for name in names:
+            os.replace(staging / name, cert_dir / name)
+        yield
+    except BaseException:
+        for name in names:
+            if (backup / name).exists():
+                os.replace(backup / name, cert_dir / name)
+            else:
+                (cert_dir / name).unlink(missing_ok=True)
+        if created:
+            cert_dir.rmdir()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -333,37 +387,27 @@ def issue_cert(
 
 
 def renew_cert(root: Path, cn: str, method: str = "tui") -> dict:
-    """Re-issue a cert for *cn*, preserving its key type and SANs."""
+    """Re-issue a cert for *cn*, preserving its key type and SANs.
+
+    If this fails, the existing cert, key and index entry stay as they were, so
+    the next run tries again.
+    """
     from ssltui.store import get_cert
 
-    entry = get_cert(root, cn)
-    if entry is None:
-        raise CAError(f"No cert found for CN={cn!r}.")
-
-    # Remove old cert files so issue_cert can overwrite
-    cert_dir = config.cert_dir(root, cn)
-    for fname in ("cert.crt", "cert.key", "chain.crt"):
-        p = cert_dir / fname
-        if p.exists():
-            p.unlink()
-
-    from ssltui.store import remove_cert
-
-    remove_cert(root, cn)
-
-    return issue_cert(
-        root,
-        cn=entry["cn"],
-        sans=[
-            s
-            for s in entry["sans"]
-            if not s.startswith("DNS:" + cn) and s != f"IP:{cn}"
-        ],
-        key_type=entry.get("key_type", "ec"),
-        validity_days=entry.get("validity_days", config.LEAF_VALIDITY_DAYS),
-        method=method,
-        event_type="renew",
-    )
+    _require_ca(root)
+    with _ca_lock(root):
+        entry = get_cert(root, cn)
+        if entry is None:
+            raise CAError(f"No cert found for CN={cn!r}.")
+        return _issue(
+            root,
+            cn=entry["cn"],
+            sans=entry["sans"],
+            key_type=entry.get("key_type", "ec"),
+            validity_days=max(1, entry.get("validity_days", config.LEAF_VALIDITY_DAYS)),
+            method=method,
+            event_type="renew",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -375,27 +419,29 @@ def revoke_cert(root: Path, cn: str, method: str = "tui") -> None:
     """Revoke a cert, update ca.crl, delete its files, and remove it from the store."""
     from ssltui.store import add_event, add_revoked, get_cert, remove_cert
 
-    entry = get_cert(root, cn)
-    if entry is None:
-        raise CAError(f"No cert found for CN={cn!r}.")
+    _require_ca(root)
+    with _ca_lock(root):
+        entry = get_cert(root, cn)
+        if entry is None:
+            raise CAError(f"No cert found for CN={cn!r}.")
 
-    add_revoked(
-        root,
-        {
-            "cn": cn,
-            "serial": entry["serial"],
-            "expiry": entry["expiry"],
-            "revoked_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    generate_crl(root)
+        add_revoked(
+            root,
+            {
+                "cn": cn,
+                "serial": entry["serial"],
+                "expiry": entry["expiry"],
+                "revoked_at": datetime.now(UTC).isoformat(),
+            },
+        )
+        _generate_crl(root)
 
-    cd = config.cert_dir(root, cn)
-    if cd.exists():
-        shutil.rmtree(cd)
+        cd = config.cert_dir(root, cn)
+        if cd.exists():
+            shutil.rmtree(cd)
 
-    remove_cert(root, cn)
-    add_event(root, "revoke", cn=cn, method=method)
+        remove_cert(root, cn)
+        add_event(root, "revoke", cn=cn, method=method)
 
 
 def generate_crl(root: Path) -> Path:
@@ -404,6 +450,13 @@ def generate_crl(root: Path) -> Path:
     Each call appends one PEM CRL block so the file accumulates a full history.
     Returns the path to ca.crl.
     """
+    _require_ca(root)
+    with _ca_lock(root):
+        return _generate_crl(root)
+
+
+def _generate_crl(root: Path) -> Path:
+    """Body of :func:`generate_crl`. Needs the CA lock."""
     from ssltui.store import list_revoked, next_crl_number
 
     revoked = list_revoked(root)
@@ -528,15 +581,12 @@ def local_ip_sans() -> list[str]:
     return out
 
 
-def _enforce_name_suffix(root: Path, cn: str, san_list: list[str]) -> None:
+def _enforce_name_suffix(suffix: str | None, cn: str, san_list: list[str]) -> None:
     """Reject the request if the CN or any DNS SAN escapes the CA's policy.
 
     IP SANs are exempt — a name-suffix policy only constrains DNS hostnames.
     No-op when the CA was initialised without a suffix restriction.
     """
-    from ssltui.store import get_name_suffix
-
-    suffix = get_name_suffix(root)
     if not suffix:
         return
 
@@ -550,39 +600,53 @@ def _enforce_name_suffix(root: Path, cn: str, san_list: list[str]) -> None:
 
 
 def _build_san_list(cn: str, extra_sans: list[str] | None) -> list[str]:
-    """Build the full SAN list, always including the CN."""
-    sans: list[str] = []
+    """Build the full SAN list, always including the CN.
 
-    # Always add CN as DNS SAN
+    Every entry is validated, because the list is written into an openssl config
+    file: an unchecked comma or newline there adds names the suffix policy never
+    saw. Commas separate names, as they do in the TUI.
+    """
+    names = [cn]
     if cn.startswith("*."):
-        sans.append(f"DNS:{cn}")
-        # Also include the base domain
-        base = cn[2:]
-        sans.append(f"DNS:{base}")
-    else:
-        sans.append(f"DNS:{cn}")
+        names.append(cn[2:])  # also cover the base domain
+    for san in extra_sans or []:
+        names.extend(san.split(","))
 
-    if extra_sans:
-        for san in extra_sans:
-            san = san.strip()
-            if not san:
-                continue
-            if san.startswith("DNS:") or san.startswith("IP:"):
-                entry = san
-            elif _looks_like_ip(san):
-                entry = f"IP:{san}"
-            else:
-                entry = f"DNS:{san}"
-            if entry not in sans:
-                sans.append(entry)
-
+    sans: list[str] = []
+    for name in names:
+        entry = _normalize_san(name)
+        if entry and entry not in sans:
+            sans.append(entry)
     return sans
 
 
-def _looks_like_ip(s: str) -> bool:
-    import re
+def _normalize_san(raw: str) -> str | None:
+    """Return *raw* as a ``DNS:`` or ``IP:`` entry, or None if it is blank.
 
-    return bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", s))
+    An IP address always becomes an ``IP:`` entry, even when written as
+    ``DNS:10.0.0.5``: clients do not match addresses against DNS names.
+    """
+    value = raw.strip()
+    prefix, sep, rest = value.partition(":")
+    kind = prefix.upper() if sep else ""
+    if kind in ("DNS", "IP"):
+        value = rest.strip()
+    value = value.removesuffix(".")
+    if not value:
+        return None
+
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        address = None
+    if address is not None and "%" not in value:
+        return f"IP:{address}"
+    if kind == "IP":
+        raise CAError(f"Invalid IP address in SAN: {raw!r}")
+    try:
+        return f"DNS:{config.validate_cn(value)}"
+    except ValueError as exc:
+        raise CAError(f"Invalid subject alternative name: {raw!r}") from exc
 
 
 def _build_ext_file(san_ext: str) -> str:
