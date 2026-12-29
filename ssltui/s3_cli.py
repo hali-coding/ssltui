@@ -207,7 +207,8 @@ def _setup(root: Path, args: argparse.Namespace) -> None:
         or config.ca_cert_path(root).exists()
         or config.db_path(root).exists()
     )
-    if joining and has_ca:
+    resuming = joining and has_ca and backend.can_resume()
+    if joining and has_ca and not resuming:
         raise StorageError(
             f"Both the bucket (prefix {settings['prefix']!r}) and {root} hold a CA. "
             "Pick another --prefix to upload this one, or an empty --dir to join."
@@ -232,12 +233,16 @@ def _setup(root: Path, args: argparse.Namespace) -> None:
     else:
         _setup_passphrase(root, settings, confirm=not joining)
 
-    if joining:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    else:
-        backend.check_conditional_writes()
+    backend.check_conditional_writes()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # If this is cut off before the settings are saved, running it again resumes.
     with storage.locked(root):
-        backend.join() if joining else backend.create()
+        if resuming:
+            backend.resume()
+        elif joining:
+            backend.join()
+        else:
+            backend.create()
         config.write_json_private(
             config.s3_credentials_path(root),
             {

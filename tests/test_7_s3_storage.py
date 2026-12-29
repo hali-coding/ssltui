@@ -196,8 +196,9 @@ def test_vault_detects_changes_and_mixups() -> None:
 
 def test_vault_limits_the_cost_a_record_can_ask_for() -> None:
     record = vault.wrap_key(vault.new_key(), PASSPHRASE)
-    with pytest.raises(vault.VaultError):
-        vault.unwrap_key({**record, "n": 2**30}, PASSPHRASE)
+    for change in ({"n": 2**30}, {"n": 2**20, "r": 16}, {"r": 0}, {"p": 100}):
+        with pytest.raises(vault.VaultError, match="key derivation"):
+            vault.unwrap_key({**record, **change}, PASSPHRASE)
 
 
 def test_the_secret_is_not_on_the_openssl_command_line(
@@ -442,6 +443,41 @@ def test_cli_reads_offline_with_a_warning(remote: Remote) -> None:
     assert "not available" in result.stderr
 
 
+@pytest.mark.parametrize("failure", ["file", "database"])
+def test_failed_fetch_leaves_the_old_copy_whole(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    ca.issue_cert(a, "one.local")
+    storage.backend(b).refresh()
+    before, certs = _files(b), store.list_certs(b)
+    ca.renew_cert(a, "one.local")
+    ca.issue_cert(a, "two.local")
+
+    with monkeypatch.context() as m:
+        if failure == "file":
+            real = os.replace
+
+            def replace(src, dst):  # type: ignore[no-untyped-def]
+                if str(dst).endswith("two.local/cert.crt"):
+                    raise OSError("disk full")
+                real(src, dst)
+
+            m.setattr("ssltui.bundle.os.replace", replace)
+        else:
+
+            def import_db(*args: object) -> int:
+                raise sqlite3.OperationalError("disk full")
+
+            m.setattr(store, "import_db", import_db)
+        with pytest.raises(StorageError, match="disk full"):
+            storage.backend(b).refresh()
+    assert (_files(b), store.list_certs(b)) == (before, certs)
+    assert not (b / "certs" / "two.local").exists()
+    storage.backend(b).refresh()
+    assert _files(b) == _files(a)
+
+
 # --- A hostile or damaged bucket ----------------------------------------------
 
 
@@ -556,6 +592,48 @@ def test_change_passphrase(remote: Remote, tmp_path: Path) -> None:
     assert result.returncode == 1 and "Wrong passphrase" in result.stderr
 
 
+def test_passphrase_change_that_lost_a_race_is_reported(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    real, raced = S3Client.put, []
+
+    def put(self, key, data, **conditions):  # type: ignore[no-untyped-def]
+        if key.endswith("head.json") and not raced:
+            raced.append(True)
+            ca.issue_cert(b, "b.local")
+        real(self, key, data, **conditions)
+
+    backend = storage.backend(a)
+    assert isinstance(backend, s3store.S3Backend)
+    monkeypatch.setattr(S3Client, "put", put)
+    with pytest.raises(StorageError, match="same moment"):
+        backend.change_passphrase("another good passphrase")
+    assert vault.unwrap_key(remote.head()["encryption"], PASSPHRASE)
+    backend.change_passphrase("another good passphrase")
+    assert vault.unwrap_key(remote.head()["encryption"], "another good passphrase")
+
+
+def test_change_followed_by_a_passphrase_change_counts_as_stored(
+    remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    other = storage.backend(b)
+    assert isinstance(other, s3store.S3Backend)
+    real, raced = S3Client.put, []
+
+    def put(self, key, data, **conditions):  # type: ignore[no-untyped-def]
+        real(self, key, data, **conditions)
+        if key.endswith("head.json") and not raced:
+            raced.append(True)
+            other.change_passphrase("another good passphrase")
+            raise S3ConditionError("a retry met our own write", 412)
+
+    monkeypatch.setattr(S3Client, "put", put)
+    ca.issue_cert(a, "a.local")
+    assert _cns(a) == ["a.local"]
+
+
 # --- Setup, disable, unencrypted ------------------------------------------------
 
 
@@ -587,6 +665,59 @@ def test_setup_never_merges_two_cas(remote: Remote, tmp_path: Path) -> None:
     assert result.returncode == 1 and "hold a CA" in result.stderr
     assert _files(other) == files
     assert not storage.is_remote(other)
+
+
+@pytest.mark.parametrize("name", ["a", "b"])
+def test_setup_can_be_repeated_if_saving_the_settings_failed(
+    remote: Remote, tmp_path: Path, name: str
+) -> None:
+    """Both for the machine that uploads the CA (a) and one that joins (b)."""
+    remote.machine("a")
+    root = remote.machine(name) if name != "a" else tmp_path / "a"
+    # What a failure at the last step leaves: all stored, but still local.
+    config.storage_settings_path(root).unlink()
+    config.s3_credentials_path(root).unlink()
+    ca.issue_cert(root, "meanwhile.local")
+    result = remote.setup(root)
+    assert result.returncode == 0, result.stderr
+    ca.issue_cert(root, "after.local")
+    assert _cns(remote.machine("c")) == ["after.local", "meanwhile.local"]
+
+
+def test_setup_does_not_resume_after_another_change(
+    remote: Remote, tmp_path: Path
+) -> None:
+    a, b = remote.machine("a"), remote.machine("b")
+    config.storage_settings_path(b).unlink()
+    ca.issue_cert(b, "b.local")
+    ca.issue_cert(a, "a.local")
+    result = remote.setup(b)
+    assert result.returncode == 1 and "hold a CA" in result.stderr
+
+
+def test_joining_also_checks_conditional_writes(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ssltui.__main__ import main
+
+    remote.machine("a")
+    real = S3Client.put
+    monkeypatch.setattr(S3Client, "put", lambda self, k, d, **_: real(self, k, d))
+    monkeypatch.setattr(config, "_override_dir", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", remote.service["access_key_id"])
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", remote.service["secret_access_key"])
+    b = tmp_path / "b"
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                *("--dir", str(b), "s3", "setup", "--prefix", remote.prefix),
+                *("--endpoint", remote.service["endpoint"]),
+                *("--bucket", remote.service["bucket"]),
+                *("--passphrase-file", str(remote.passphrase_file)),
+            ]
+        )
+    assert error.value.code == 1
+    assert not storage.is_remote(b) and not (b / "ca.key").exists()
 
 
 def test_setup_refuses_a_service_without_conditional_writes(

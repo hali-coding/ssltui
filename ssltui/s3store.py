@@ -182,6 +182,20 @@ class S3Backend:
         config.s3_state_path(self.root).unlink(missing_ok=True)
         self._pull()
 
+    def can_resume(self) -> bool:
+        """True if setup stored this very CA but did not get to save its settings."""
+        state = self.state()
+        return state.clean and state.snapshot == self._fetch_head()[0]["snapshot"]
+
+    def resume(self) -> None:
+        """Finish such a setup, with any change made here since. Needs the lock."""
+        head, etag = self._fetch_head()
+        key = self._data_key(head)
+        self._verify_head(head, key)
+        if head["snapshot"] != self.state().snapshot:
+            raise StorageError("Another machine has just changed the CA in S3.")
+        self._commit(head, etag, key)
+
     def unlock(self) -> None:
         """Check the passphrase against the bucket."""
         self._data_key(self._fetch_head()[0])
@@ -194,7 +208,7 @@ class S3Backend:
                 raise StorageError("The CA in S3 is not encrypted.")
             self._verify_head(head, key)
             head["encryption"] = vault.wrap_key(key, new)
-            self._put_head(head, etag, key)
+            self._put_head(head, etag, key, new_passphrase=True)
 
     def history(self) -> list[dict]:
         """The snapshots that can be restored, latest first."""
@@ -326,7 +340,13 @@ class S3Backend:
         self._save_state(State(generation, name, _now(), last_event, True))
         self._prune(new_head)
 
-    def _put_head(self, head: dict, etag: str | None, key: bytes | None) -> None:
+    def _put_head(
+        self,
+        head: dict,
+        etag: str | None,
+        key: bytes | None,
+        new_passphrase: bool = False,
+    ) -> None:
         head = {k: v for k, v in head.items() if k != "mac"}
         if key is not None:
             head["mac"] = vault.sign(key, "head", _canonical(head)).hex()
@@ -341,7 +361,7 @@ class S3Backend:
         # The write may have gone through even so: an answer can get lost.
         try:
             stored = self.client.get(self._key(_HEAD))[0]
-            if stored == body or self._builds_on(stored, head, key):
+            if stored == body or self._includes(stored, head, key, new_passphrase):
                 return
         except S3NotFoundError:
             pass
@@ -357,14 +377,20 @@ class S3Backend:
             ) from error
         raise _unavailable(error) from error
 
-    def _builds_on(self, stored: bytes, head: dict, key: bytes | None) -> bool:
-        """True if *head* was stored and another machine has since added to it."""
+    def _includes(
+        self, stored: bytes, head: dict, key: bytes | None, new_passphrase: bool
+    ) -> bool:
+        """True if *stored* is what another machine later made of *head*.
+
+        Snapshot names and encryption records are random, so finding ours proves
+        that our write came first.
+        """
         try:
             newer = json.loads(stored)
             self._verify_head(newer, key)
-            return newer["generation"] > head["generation"] and any(
-                e["snapshot"] == head["snapshot"] for e in newer["history"]
-            )
+            if new_passphrase:
+                return newer["encryption"] == head["encryption"]
+            return any(e["snapshot"] == head["snapshot"] for e in newer["history"])
         except (ValueError, KeyError, TypeError, StorageError):
             return False
 

@@ -27,7 +27,9 @@ _CIPHER = ["enc", "-aes-256-ctr", "-pbkdf2", "-iter", "1000", "-md", "sha256"]
 
 # About 128 MB and half a second per guess.
 _SCRYPT = {"n": 2**17, "r": 8, "p": 1}
-_SCRYPT_LIMITS = {"n": 2**20, "r": 16, "p": 4}
+# Twice that, and no more than 4 passes, for records written by later versions.
+_MAX_SCRYPT_MEMORY = 256 * 2**20
+_MAX_SCRYPT_PASSES = 4
 
 
 class VaultError(Exception):
@@ -81,8 +83,11 @@ def unwrap_key(record: dict, passphrase: str) -> bytes:
     try:
         params = {k: int(record[k]) for k in _SCRYPT}
         # The record comes from the bucket: do not let it exhaust our memory.
-        if record["kdf"] != "scrypt" or any(
-            not 1 <= params[k] <= _SCRYPT_LIMITS[k] for k in params
+        if (
+            record["kdf"] != "scrypt"
+            or min(params.values()) < 1
+            or 128 * params["r"] * (params["n"] + params["p"]) > _MAX_SCRYPT_MEMORY
+            or params["p"] > _MAX_SCRYPT_PASSES
         ):
             raise VaultError("unsupported key derivation settings")
         salt = base64.b64decode(record["salt"], validate=True)

@@ -7,6 +7,8 @@ import os
 import shutil
 import tarfile
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from ssltui import config, store
@@ -43,15 +45,16 @@ def pack(root: Path) -> tuple[bytes, int]:
 def unpack(root: Path, data: bytes, after_event_id: int) -> int:
     """Make the CA in *root* match the archive *data*; return its last event id.
 
-    Local events newer than *after_event_id* survive (see ``store.import_db``).
+    Local events newer than *after_event_id* survive (see ``store.import_db``). If
+    anything fails, the CA in *root* stays as it was.
     Unchanged files are left alone: watchers and the server follow their mtimes.
     """
     files = _read(data)
     with tempfile.TemporaryDirectory(dir=root, prefix=".unpack-") as tmp:
-        _write_files(root, files, Path(tmp))
         db = Path(tmp) / _DB
         config.write_private(db, files[_DB])
-        last_event = store.import_db(root, db, after_event_id)
+        with _replaced(root, files, Path(tmp)):
+            last_event = store.import_db(root, db, after_event_id)
     _remove_other_certs(root, {Path(n).parent.name for n in files if "/" in n})
     return last_event
 
@@ -63,10 +66,10 @@ def unpack_older(root: Path, data: bytes) -> None:
     for name in ("ca.crl", "api_token"):
         files.pop(name, None)
     with tempfile.TemporaryDirectory(dir=root, prefix=".unpack-") as tmp:
-        _write_files(root, files, Path(tmp))
         db = Path(tmp) / _DB
         config.write_private(db, files[_DB])
-        store.import_older_db(root, db)
+        with _replaced(root, files, Path(tmp)):
+            store.import_older_db(root, db)
     _remove_other_certs(
         root, {config.cert_dir(root, c["cn"]).name for c in store.list_certs(root)}
     )
@@ -123,19 +126,40 @@ def _read(data: bytes) -> dict[str, bytes]:
     return files
 
 
-def _write_files(root: Path, files: dict[str, bytes], staging: Path) -> None:
+@contextmanager
+def _replaced(root: Path, files: dict[str, bytes], staging: Path) -> Iterator[None]:
+    """Put *files* in place, and the old ones back if that or the body fails."""
     (root / "certs").mkdir(mode=0o700, exist_ok=True)
+    # Write everything aside first: running out of disk space is then harmless.
+    changed: list[tuple[Path, Path, Path]] = []
     for name, data in files.items():
-        if name == _DB:
-            continue
         dest = root / name
-        if dest.exists() and dest.read_bytes() == data:
+        if name == _DB or (dest.exists() and dest.read_bytes() == data):
             continue
-        dest.parent.mkdir(mode=0o700, exist_ok=True)
-        staged = staging / "file"
-        config.write_private(staged, data)
-        staged.chmod({**_ROOT_FILES, **_CERT_FILES}[dest.name])
-        os.replace(staged, dest)
+        new, old = staging / f"new-{len(changed)}", staging / f"old-{len(changed)}"
+        config.write_private(new, data)
+        new.chmod({**_ROOT_FILES, **_CERT_FILES}[dest.name])
+        if dest.exists():
+            shutil.copy2(dest, old)
+        changed.append((new, old, dest))
+
+    created: list[Path] = []
+    try:
+        for new, _, dest in changed:
+            if not dest.parent.exists():
+                dest.parent.mkdir(mode=0o700)
+                created.append(dest.parent)
+            os.replace(new, dest)
+        yield
+    except BaseException:
+        for _, old, dest in changed:
+            if old.exists():
+                os.replace(old, dest)
+            else:
+                dest.unlink(missing_ok=True)
+        for folder in created:
+            folder.rmdir()
+        raise
 
 
 def _remove_other_certs(root: Path, keep: set[str]) -> None:
