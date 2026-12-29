@@ -24,7 +24,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - name: Sync dependencies
         run: uv sync --all-extras
       - name: Ruff lint
@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13"]   # oldest supported, and the main one
+        python: ["3.12", "3.15"]   # oldest and newest supported
     steps:
       - uses: actions/checkout@v7
         with:
@@ -98,7 +98,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - name: Sync dependencies
         run: uv sync --all-extras
       - name: Create the bucket
