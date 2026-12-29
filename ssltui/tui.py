@@ -252,7 +252,7 @@ class InitCAScreen(ModalScreen):
             with RadioSet(id="key_type"):
                 yield RadioButton("EC P-384 (recommended)", value=True, id="ec")
                 yield RadioButton("RSA 4096", id="rsa")
-            yield Static("", id="error")
+            yield Static("", id="error", markup=False)
             with Horizontal():
                 yield Button("Create CA", variant="primary", id="create")
                 yield Button("Cancel", id="cancel")
@@ -272,7 +272,11 @@ class InitCAScreen(ModalScreen):
             self._do_create()
 
     def action_create(self) -> None:
-        self._do_create()
+        # The Enter binding has priority, so it also fires on the Cancel button.
+        if self.focused is not None and self.focused.id == "cancel":
+            self.action_cancel()
+        else:
+            self._do_create()
 
     def action_cancel(self) -> None:
         self.dismiss(False)
@@ -346,7 +350,7 @@ class IssueCertScreen(ModalScreen):
             with RadioSet(id="key_type"):
                 yield RadioButton("EC P-384 (recommended)", value=True, id="ec")
                 yield RadioButton("RSA 4096", id="rsa")
-            yield Static("", id="error")
+            yield Static("", id="error", markup=False)
             with Horizontal():
                 yield Button("Issue", variant="primary", id="issue")
                 yield Button("Cancel", id="cancel")
@@ -530,7 +534,7 @@ class CertDetailScreen(ModalScreen):
             self.query_one("#status", Static).update("[green]Renewed.[/green]")
             self.dismiss("renewed")
         except CAError as exc:
-            self.query_one("#status", Static).update(f"[red]{exc}[/red]")
+            self.query_one("#status", Static).update(Text(str(exc), style="red"))
 
     def action_revoke(self) -> None:
         self.app.push_screen(
@@ -549,7 +553,7 @@ class CertDetailScreen(ModalScreen):
             revoke_cert(_root(), cn)
             self.dismiss("revoked")
         except CAError as exc:
-            self.query_one("#status", Static).update(f"[red]{exc}[/red]")
+            self.query_one("#status", Static).update(Text(str(exc), style="red"))
 
 
 # ---------------------------------------------------------------------------
@@ -725,9 +729,14 @@ class SaveCertScreen(ModalScreen):
     """
 
     def __init__(
-        self, pem: str, default_path: str, title: str = "Save Certificate"
+        self,
+        pem: str,
+        default_path: str,
+        title: str = "Save Certificate",
+        private: bool = False,
     ) -> None:
         super().__init__()
+        self._private = private
         self._pem = pem
         self._default_path = default_path
         self._title = title
@@ -739,7 +748,7 @@ class SaveCertScreen(ModalScreen):
                 "Edit the path below, then press Enter or Save.", classes="hint"
             )
             yield Input(value=self._default_path, id="path")
-            yield Static("", id="error")
+            yield Static("", id="error", markup=False)
             with Horizontal():
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
@@ -769,7 +778,10 @@ class SaveCertScreen(ModalScreen):
         path = Path(path_str).expanduser()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(self._pem)
+            if self._private:
+                config.write_private(path, self._pem.encode())
+            else:
+                path.write_text(self._pem)
             self.dismiss(str(path))
         except OSError as exc:
             self.query_one("#error", Static).update(str(exc))
@@ -886,7 +898,8 @@ class CertViewScreen(Screen):
         self.app.pop_screen()
 
     def action_save(self) -> None:
-        if self._showing_key and self._key_pem is not None:
+        private = self._showing_key and self._key_pem is not None
+        if private:
             cn = self._title.removeprefix("Certificate: ")
             safe_name = cn.replace("*", "wildcard").replace("/", "_")
             combined = self._pem.rstrip("\n") + "\n" + self._key_pem
@@ -896,7 +909,9 @@ class CertViewScreen(Screen):
         else:
             content = self._pem
             default = str(Path.home() / self._filename)
-        self.app.push_screen(SaveCertScreen(content, default), self._on_saved)
+        self.app.push_screen(
+            SaveCertScreen(content, default, private=private), self._on_saved
+        )
 
     def _on_saved(self, path: str | None) -> None:
         if path:
@@ -1130,7 +1145,7 @@ class MainScreen(Screen):
         entry = store.get_cert(_root(), cn)
         if not entry:
             return
-        cert_path = Path(entry["cert"])
+        cert_path = config.cert_file(_root(), cn, "cert.crt")
         if not cert_path.exists():
             self.notify("Cert file not found on disk.", severity="error")
             return
@@ -1145,7 +1160,7 @@ class MainScreen(Screen):
                 pem=pem,
                 filename=f"{safe_name}.crt",
                 info=info,
-                key_path=Path(entry["key"]),
+                key_path=config.cert_file(_root(), cn, "cert.key"),
             )
         )
 
