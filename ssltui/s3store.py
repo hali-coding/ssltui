@@ -336,8 +336,13 @@ class S3Backend:
             pass  # a retry met its own first attempt: the name is random
         except S3Error as exc:
             raise _unavailable(exc) from exc
+        state = State(generation, name, _now(), last_event, True)
+        if etag is None:
+            # Setup: from here on the bucket may hold this CA, whatever fails
+            # next. This lets a second try recognise it (see can_resume).
+            self._save_state(state)
         self._put_head(new_head, etag, key)
-        self._save_state(State(generation, name, _now(), last_event, True))
+        self._save_state(state)
         self._prune(new_head)
 
     def _put_head(

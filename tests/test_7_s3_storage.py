@@ -199,6 +199,10 @@ def test_vault_limits_the_cost_a_record_can_ask_for() -> None:
     for change in ({"n": 2**30}, {"n": 2**20, "r": 16}, {"r": 0}, {"p": 100}):
         with pytest.raises(vault.VaultError, match="key derivation"):
             vault.unwrap_key({**record, **change}, PASSPHRASE)
+    # Twice today's cost is allowed: this gets as far as trying the key.
+    with pytest.raises(vault.VaultError) as error:
+        vault.unwrap_key({**record, "n": 2**18}, PASSPHRASE)
+    assert "key derivation" not in str(error.value)
 
 
 def test_the_secret_is_not_on_the_openssl_command_line(
@@ -682,6 +686,53 @@ def test_setup_can_be_repeated_if_saving_the_settings_failed(
     assert result.returncode == 0, result.stderr
     ca.issue_cert(root, "after.local")
     assert _cns(remote.machine("c")) == ["after.local", "meanwhile.local"]
+
+
+@pytest.mark.parametrize("failure", ["contact lost", "disk full"])
+def test_setup_can_be_repeated_if_it_stopped_right_after_the_upload(
+    remote: Remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    root = tmp_path / "a"
+    ca.init_ca(root)
+    settings = {
+        **{k: remote.service[k] for k in ("endpoint", "bucket")},
+        "region": "auto",
+        "prefix": remote.prefix,
+        "encrypted": True,
+        "passphrase_file": str(remote.passphrase_file),
+    }
+    backend = s3store.S3Backend(root, settings, remote.service)
+    real_put, real_get, real_save = S3Client.put, S3Client.get, backend._save_state
+    stored: list[bool] = []
+
+    def put(self, key, data, **conditions):  # type: ignore[no-untyped-def]
+        real_put(self, key, data, **conditions)
+        if key.endswith("head.json"):
+            stored.append(True)
+            if failure == "contact lost":
+                raise S3Error("connection reset")
+
+    def get(self, key):  # type: ignore[no-untyped-def]
+        if stored:
+            raise S3Error("connection reset")
+        return real_get(self, key)
+
+    def save(state: s3store.State) -> None:
+        if stored:
+            raise OSError("disk full")
+        real_save(state)
+
+    with monkeypatch.context() as m:
+        m.setattr(S3Client, "put", put)
+        m.setattr(S3Client, "get", get)
+        m.setattr(backend, "_save_state", save)
+        with pytest.raises((StorageError, OSError)), storage.locked(root):
+            backend.create()
+    assert stored and not storage.is_remote(root)
+    result = remote.setup(root)
+    assert result.returncode == 0, result.stderr
+    ca.issue_cert(root, "after.local")
+    assert _cns(remote.machine("b")) == ["after.local"]
 
 
 def test_setup_does_not_resume_after_another_change(

@@ -235,7 +235,8 @@ def _setup(root: Path, args: argparse.Namespace) -> None:
 
     backend.check_conditional_writes()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # If this is cut off before the settings are saved, running it again resumes.
+    # If this is cut off once the CA is stored, running it again resumes. A join
+    # cut off while unpacking needs an empty directory: it may hold half a CA.
     with storage.locked(root):
         if resuming:
             backend.resume()

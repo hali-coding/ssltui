@@ -28,7 +28,7 @@ _CIPHER = ["enc", "-aes-256-ctr", "-pbkdf2", "-iter", "1000", "-md", "sha256"]
 # About 128 MB and half a second per guess.
 _SCRYPT = {"n": 2**17, "r": 8, "p": 1}
 # Twice that, and no more than 4 passes, for records written by later versions.
-_MAX_SCRYPT_MEMORY = 256 * 2**20
+_MAX_SCRYPT_MEMORY = 257 * 2**20  # the passes add a little
 _MAX_SCRYPT_PASSES = 4
 
 
