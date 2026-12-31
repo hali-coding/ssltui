@@ -69,21 +69,34 @@ jobs:
           retention-days: 30
 
   # The test job runs the S3 tests against a small fake server. This one runs them
-  # against MinIO, which checks request signatures and conditional writes for real.
+  # against real ones, which check request signatures and conditional writes. Two
+  # independent servers catch assumptions that only hold for one of them.
   test-s3:
-    name: test (S3 on MinIO)
+    name: test (S3 on ${{ matrix.server }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MinIO no longer publishes images. Chainguard's fork still gets security
+          # fixes; its free images only have the "latest" tag.
+          - server: MinIO
+            image: cgr.dev/chainguard/minio:latest
+            command: server /data
+          - server: RustFS
+            image: rustfs/rustfs:1.1.0
+            command: rustfs   # the image's default
     services:
-      minio:
-        # MinIO no longer publishes images. Chainguard's fork still gets security
-        # fixes; its free images only have the "latest" tag.
-        image: cgr.dev/chainguard/minio:latest
-        command: server /data
+      s3:
+        image: ${{ matrix.image }}
+        command: ${{ matrix.command }}
         env:
-          # For this throwaway container only.
+          # For this throwaway container only. Each server ignores the other's names.
           MINIO_ROOT_USER: ssltui-ci
           MINIO_ROOT_PASSWORD: ssltui-ci-password
+          RUSTFS_ACCESS_KEY: ssltui-ci
+          RUSTFS_SECRET_KEY: ssltui-ci-password
         ports:
           - 9000:9000
     env:
@@ -102,7 +115,7 @@ jobs:
       - name: Sync dependencies
         run: uv sync --all-extras
       - name: Create the bucket
-        # Also waits for MinIO to start.
+        # Also waits for the server to start.
         run: |
           curl --fail-with-body --silent --show-error \
             --retry 30 --retry-delay 1 --retry-all-errors \

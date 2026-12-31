@@ -1,7 +1,7 @@
 """A small S3 client: the few calls ssltui needs, signed with AWS Signature V4.
 
 Works with any S3-compatible service that supports conditional PUTs, such as
-Cloudflare R2, MinIO and AWS S3. Buckets are addressed by path.
+Cloudflare R2, MinIO, RustFS and AWS S3. Buckets are addressed by path.
 """
 
 from __future__ import annotations
