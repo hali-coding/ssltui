@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/hali-coding/ssltui/compare/v0.3.1...v0.4.0) (2026-12-31)
+
+
+### Features
+
+* choose local or S3 storage in the init dialog ([#34](https://github.com/hali-coding/ssltui/issues/34)) ([3c5cd6b](https://github.com/hali-coding/ssltui/commit/3c5cd6b610ecdee03cab23179f65efd09eda2d19))
+* optionally keep the CA in S3-compatible storage ([#32](https://github.com/hali-coding/ssltui/issues/32)) ([f5b39c0](https://github.com/hali-coding/ssltui/commit/f5b39c00112a77a003b69bbedd0330243a1c7bc1))
+
+
+### Bug Fixes
+
+* keep certs when renewal fails and other bugs from the initial review ([#30](https://github.com/hali-coding/ssltui/issues/30)) ([8e57838](https://github.com/hali-coding/ssltui/commit/8e578380cba7e7c5f1c3dea2c1f90ec421dd64d1))
+
 ## [0.3.1](https://github.com/hali-coding/ssltui/compare/v0.3.0...v0.3.1) (2026-12-14)
 
 
