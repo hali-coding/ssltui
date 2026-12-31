@@ -145,8 +145,8 @@ mode so reading never waits.
 ### Keeping the CA in S3
 
 The CA is local by default. Optionally, an S3-compatible bucket (Cloudflare R2,
-MinIO, AWS S3) can be the main store, so several machines can share one CA. Choose
-S3 when you create the CA in the TUI, or move an existing CA there:
+MinIO, RustFS, AWS S3) can be the main store, so several machines can share one CA.
+Choose S3 when you create the CA in the TUI, or move an existing CA there:
 
 ```bash
 ssltui s3 setup --endpoint https://<account>.r2.cloudflarestorage.com --bucket my-bucket
@@ -521,9 +521,10 @@ Run the tests (the TUI tests are skipped if `tmux` is not installed):
 uv run pytest
 ```
 
-The S3 tests use a small in-memory server, and CI also runs them against MinIO. To run them against a real service,
-set `SSLTUI_TEST_S3_ENDPOINT`, `SSLTUI_TEST_S3_BUCKET`, `AWS_ACCESS_KEY_ID` and
-`AWS_SECRET_ACCESS_KEY`. They only touch `ssltui-test/` in that bucket.
+The S3 tests use a small in-memory server, and CI also runs them against MinIO and
+RustFS. To run them against a real service, set `SSLTUI_TEST_S3_ENDPOINT`,
+`SSLTUI_TEST_S3_BUCKET`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. They
+only touch `ssltui-test/` in that bucket.
 
 CI runs the same `ruff check`, `ruff format --check`, and `pytest` on every pull
 request against `main` (see [.github/workflows/pr.yaml](.github/workflows/pr.yaml)).
